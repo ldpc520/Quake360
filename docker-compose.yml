@@ -1,0 +1,13 @@
+services:
+  iptv-monitor:
+    image: ken01982/quake360:latest
+    container_name: iptv-monitor
+    ports:
+      - "6605:6605"
+    # data 卷持久化全部运行时数据：config.ini（首次启动自动生成）、
+    # iptv.db、.secret_key、令牌状态、archive 存档。容器重建不丢配置。
+    # 容器以非 root 用户 10001 运行，宿主机 data 目录需可被该用户写入：
+    #   mkdir -p data && sudo chown -R 10001:10001 data
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

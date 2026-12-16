@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block title %}系统配置{% endblock %}
+{% block nav %}
+<nav class="nav">
+  <span class="brand">组播IP监控</span>
+  <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="{{ url_for('history') }}">历史</a>
+  <a href="{{ url_for('config') }}" class="active">配置</a>
+  <a href="{{ url_for('logs') }}">日志</a>
+  <span class="spacer"></span>
+  <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
+</nav>
+{% endblock %}
+{% block content %}
+<div class="config-wrap">
+  <div class="page-head">
+    <div>
+      <h2>系统配置</h2>
+      <p class="hint">每项设置独立填写，底部统一保存；保存后定时任务会自动重新排程。</p>
+    </div>
+  </div>
+
+  {% if must_change %}<div class="alert">当前仍是初始密码 123456，请先在下方设置至少 8 位的新密码并保存，之后才能访问其它页面。</div>{% endif %}
+  {% if saved %}<div class="alert alert-ok">配置已保存并重新加载调度任务。</div>{% endif %}
+  {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+
+  <form method="post" action="{{ url_for('config') }}" id="config-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <section class="settings-card">
+      <div class="settings-head">
+        <div>
+          <h3>通用设置</h3>
+          <p>网页登录、自动采集与拉流验证参数。</p>
+        </div>
+      </div>
+      <div class="form-grid">
+        <label class="field">
+          <span>页面登录密码</span>
+          <input type="password" name="password" value="" autocomplete="new-password" placeholder="留空则不修改">
+          <small>留空表示不修改当前密码；新密码至少 8 位，填写后会以哈希形式保存，不再明文存储。</small>
+        </label>
+        <label class="field">
+          <span>监听地址</span>
+          <input type="text" name="bind_host" value="{{ settings.bind_host }}" placeholder="127.0.0.1" required>
+          <small>127.0.0.1 仅本机可访问（最安全）；需局域网/公网访问改为 0.0.0.0。</small>
+        </label>
+        <label class="field">
+          <span>每天采集次数</span>
+          <input type="number" name="scrape_times_per_day" value="{{ settings.scrape_times_per_day }}" min="1" max="24" required>
+          <small>1-24 次，将在 24 小时内平均分布。</small>
+        </label>
+        <label class="field checkbox-field">
+          <span>启用每天自动采集</span>
+          <span class="switch-line">
+            <input type="checkbox" name="auto_scrape" value="1" {% if settings.auto_scrape %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>关闭后只在「手动采集」时执行，不再定时耗 Quake API 积分。</small>
+        </label>
+        <label class="field">
+          <span>每日验证小时</span>
+          <input type="text" name="validate_hours" value="{{ settings.validate_hours }}" placeholder="3 或 3,15" required>
+          <small>0-23，可用逗号填写多个小时；实际在该小时的 15 分执行。</small>
+        </label>
+        <label class="field">
+          <span>拉流验证超时（秒）</span>
+          <input type="number" name="validate_timeout" value="{{ settings.validate_timeout }}" min="1" max="120" required>
+          <small>单个播放地址的 aiohttp 拉流超时时间。</small>
+        </label>
+        <label class="field">
+          <span>卡顿检测拉流时长（秒）</span>
+          <input type="number" name="measure_seconds" value="{{ settings.measure_seconds }}" min="1" max="600" required>
+          <small>「断流检测」时每条源持续拉流的时长，越长越准但单次越慢。</small>
+        </label>
+        <label class="field">
+          <span>卡顿判定码率阈值（Kbps）</span>
+          <input type="number" name="slow_kbps" value="{{ settings.slow_kbps }}" min="100" max="20000" required>
+          <small>持续平均码率低于此值判为「卡顿」（SD≈1000-2000，HD≈4000-8000）。</small>
+        </label>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-head">
+        <div>
+          <h3>Quake API</h3>
+          <p>网络空间搜索、分页与采集前额度保护。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" onclick="toggleSecret('api-key-input', this)">显示 API Key</button>
+      </div>
+      <div class="form-grid">
+        <label class="field field-wide">
+          <span>API Key</span>
+          <input id="api-key-input" type="password" name="api_key" value="{{ settings.api_key }}" autocomplete="off" placeholder="在 Quake 个人中心生成">
+          <small>请求时通过 X-QuakeToken 使用；页面仅在登录后可见。</small>
+        </label>
+        <label class="field">
+          <span>省份字段</span>
+          <input type="text" name="geo_field" value="{{ settings.geo_field }}" required>
+          <small>中文省份默认使用 province_cn。</small>
+        </label>
+        <label class="field">
+          <span>每页条数</span>
+          <input type="number" name="page_size" value="{{ settings.page_size }}" min="1" max="50" required>
+          <small>Quake API 单页最多 50 条。</small>
+        </label>
+        <label class="field">
+          <span>每地区抓取页数</span>
+          <input type="number" name="max_pages" value="{{ settings.max_pages }}" min="1" max="100" required>
+          <small>预计请求数 = 有效地区数 × 页数。</small>
+        </label>
+        <label class="field">
+          <span>搜索时间范围（月）</span>
+          <input type="number" name="search_window_months" value="{{ settings.search_window_months }}" min="0" max="120" required>
+          <small>仅返回该时间窗口内的资产，0 表示不限制；默认 6 个月。</small>
+        </label>
+        <label class="field checkbox-field">
+          <span>采集前额度保护</span>
+          <span class="switch-line">
+            <input type="checkbox" name="quota_precheck" value="1" {% if settings.quota_precheck %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>API 查询次数或积分不足以完成本轮采集时跳过并告警。</small>
+        </label>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-head">
+        <div>
+          <h3>搜索来源（多套 Quake 语法）</h3>
+          <p>与 FOFA 通用，字段微调。每行：类型 | 查询语句 | 频道接口（酒店类可选）。查询支持占位符 {province}/{city}/{country}（按地区逐个替换）。</p>
+        </div>
+        <button type="button" class="btn" onclick="addSourceRow()">增加来源</button>
+      </div>
+      <div class="region-table-wrap">
+        <table class="region-table" id="source-table">
+          <thead>
+            <tr><th>来源名</th><th>类型</th><th>Quake 查询语句</th><th>频道列表接口（支持 {ip}{port}）</th><th>启用</th><th>操作</th></tr>
+          </thead>
+          <tbody id="source-rows">
+            {% for s in source_rows %}
+            <tr>
+              <td><input type="text" name="source_name[]" value="{{ s.name }}" placeholder="来源名"></td>
+              <td>
+                <select name="source_type[]">
+                  {% for t in ('组播','酒店','直播代理','代理') %}
+                  <option value="{{ t }}" {% if t == s.type %}selected{% endif %}>{{ t }}</option>
+                  {% endfor %}
+                </select>
+              </td>
+              <td><input type="text" name="source_query[]" value="{{ s.query }}" placeholder='response:"x" AND province_cn:"{province}"'></td>
+              <td><input type="text" name="source_api[]" value="{{ s.channel_api }}" placeholder="http://{ip}:{port}/...（可选）"></td>
+              <td>
+                <label class="switch">
+                  <input type="checkbox" name="source_enabled[]" value="1" {% if s.get('enabled', True) %}checked{% endif %}>
+                  <span class="slider"></span>
+                </label>
+              </td>
+              <td><button type="button" class="btn btn-sm btn-danger" onclick="removeRow(this)">删除</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="settings-card">
+      <div class="settings-head">
+        <div>
+          <h3>地区与组播ID</h3>
+          <p>采集到的公网 IP 会按所在省份匹配对应组播ID进行拉流验证。</p>
+        </div>
+        <button type="button" class="btn" onclick="addRegionRow()">增加地区</button>
+      </div>
+      <div class="region-table-wrap">
+        <table class="region-table" id="region-table">
+          <thead>
+            <tr><th>省份关键词</th><th>组播ID:端口</th><th>启用采集</th><th>操作</th></tr>
+          </thead>
+          <tbody id="region-rows">
+            {% for row in region_rows %}
+            <tr>
+              <td><input type="text" name="province_kw[]" value="{{ row.province_kw }}" placeholder="广东" required></td>
+              <td><input type="text" name="multicast[]" value="{{ row.multicast }}" placeholder="239.77.0.129:5146" required></td>
+              <td>
+                <label class="switch">
+                  <input type="checkbox" name="region_enabled[]" value="1" {% if row.get('enabled', True) %}checked{% endif %}>
+                  <span class="slider"></span>
+                </label>
+              </td>
+              <td><button type="button" class="btn btn-sm btn-danger" onclick="removeRegionRow(this)">删除</button></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="config-savebar">
+      <span>所有设置将统一写入 <code>config.ini</code></span>
+      <div class="actions">
+        <a href="{{ url_for('index') }}" class="btn btn-ghost">取消</a>
+        <button type="submit" class="btn btn-primary">统一保存设置</button>
+      </div>
+    </div>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  function removeRow(btn) {
+    var tr = btn.closest('tr');
+    if (tr) tr.parentNode.removeChild(tr);
+  }
+  function addSourceRow() {
+    var tb = document.getElementById('source-rows');
+    var tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><input type="text" name="source_name[]" placeholder="来源名"></td>' +
+      '<td><select name="source_type[]">' +
+        '<option>组播</option><option>酒店</option><option>直播代理</option><option>代理</option>' +
+      '</select></td>' +
+      '<td><input type="text" name="source_query[]" placeholder=\'response:"x" AND province_cn:"{province}"\'></td>' +
+      '<td><input type="text" name="source_api[]" placeholder="http://{ip}:{port}/...（可选）"></td>' +
+      '<td><label class="switch"><input type="checkbox" name="source_enabled[]" value="1" checked><span class="slider"></span></label></td>' +
+      '<td><button type="button" class="btn btn-sm btn-danger" onclick="removeRow(this)">删除</button></td>';
+    tb.appendChild(tr);
+  }
+  // 启用开关：关闭不等于删除。每个来源行必须固定提交一个 enabled 值（0/1），
+  // 否则浏览器不会提交未勾选的 checkbox，导致后端数组错位、zip 截断而丢失来源。
+  document.getElementById('config-form').addEventListener('submit', function() {
+    document.querySelectorAll('#source-rows tr').forEach(function(tr) {
+      var cb = tr.querySelector('input[type="checkbox"][name="source_enabled[]"]');
+      if (!cb) return;
+      var hidden = document.createElement('input');
+      hidden.type = 'hidden';
+      hidden.name = 'source_enabled[]';
+      hidden.value = cb.checked ? '1' : '0';
+      tr.appendChild(hidden);
+      cb.disabled = true; // 禁掉 checkbox 本身，只提交上面的 hidden 值
+    });
+    // 地区启用开关同理
+    document.querySelectorAll('#region-rows tr').forEach(function(tr) {
+      var cb = tr.querySelector('input[type="checkbox"][name="region_enabled[]"]');
+      if (!cb) return;
+      var hidden = document.createElement('input');
+      hidden.type = 'hidden';
+      hidden.name = 'region_enabled[]';
+      hidden.value = cb.checked ? '1' : '0';
+      tr.appendChild(hidden);
+      cb.disabled = true;
+    });
+  });
+  ensureRegionRow();
+</script>
+{% endblock %}

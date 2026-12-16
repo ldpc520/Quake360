@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}运行日志{% endblock %}
+{% block nav %}
+<nav class="nav">
+  <span class="brand">组播IP监控</span>
+  <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="{{ url_for('history') }}">历史</a>
+  <a href="{{ url_for('config') }}">配置</a>
+  <a href="{{ url_for('logs') }}" class="active">日志</a>
+  <span class="spacer"></span>
+  <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
+</nav>
+{% endblock %}
+{% block content %}
+<h2>运行日志</h2>
+<p class="hint">实时捕获后台任务、采集、验证与断流检测的输出；按时间倒序，最新日志在最前。</p>
+
+<div class="toolbar">
+  <span class="stat">共 {{ total }} 行 · 每页 {{ per_page }} 行 · 第 {{ page }} / {{ total_pages }} 页</span>
+  <span class="status" id="task-status"></span>
+  <button class="btn btn-sm btn-danger" id="btn-clear-log" onclick="doClear('log')">清空日志</button>
+  <span class="switch-line" style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;color:var(--text);">
+    <span>自动刷新</span>
+    <label class="switch">
+      <input type="checkbox" id="auto-refresh" checked>
+      <span class="slider"></span>
+    </label>
+  </span>
+</div>
+
+<div class="log-wrap">
+  {% if lines %}
+  <pre class="log-content">{%- for line in lines -%}{{ line }}{% endfor -%}</pre>
+  {% else %}
+  <div class="empty">暂无日志，执行任务后将自动写入 <code>data/app.log</code></div>
+  {% endif %}
+</div>
+
+{% set start_page, end_page = pager_window(page, total_pages) %}
+<div class="pager">
+  {% if page > 1 %}
+  <a class="pager-btn" href="{{ url_for('logs', page=1) }}">首页</a>
+  {% else %}
+  <span class="pager-btn disabled">首页</span>
+  {% endif %}
+
+  {% if page > 1 %}
+  <a href="{{ url_for('logs', page=page-1) }}">&lt;&lt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&lt;&lt;</span>
+  {% endif %}
+
+  {% for p in range(start_page, end_page + 1) %}
+    {% if p == page %}
+    <span class="pager-btn current">{{ p }}</span>
+    {% else %}
+    <a class="pager-btn" href="{{ url_for('logs', page=p) }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+
+  {% if page < total_pages %}
+  <a href="{{ url_for('logs', page=page+1) }}">&gt;&gt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&gt;&gt;</span>
+  {% endif %}
+
+  <span class="pager-info">Pages: {{ page }}/{{ total_pages }}</span>
+
+  <form class="pager-go" onsubmit="return goPage(this)">
+    <input type="number" name="page" min="1" max="{{ total_pages }}" value="{{ page }}">
+    <button type="submit">Go</button>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  function goPage(form) {
+    var p = parseInt(form.page.value, 10);
+    if (!p || p < 1 || p > {{ total_pages }}) return false;
+    var url = new URL(window.location.href);
+    url.searchParams.set('page', p);
+    window.location.href = url.toString();
+    return false;
+  }
+  function doClear(what) {
+    if (!window.confirm('确定要清空' + (what === 'log' ? '所有日志' : '所有历史记录') + '吗？此操作不可撤销。')) return;
+    var csrf = '';
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (meta) csrf = meta.getAttribute('content');
+    var statusEl = document.getElementById('task-status');
+    if (statusEl) statusEl.textContent = '清空中…';
+    fetch('/clear_' + what, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': csrf },
+    })
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        if (statusEl) statusEl.textContent = d.msg;
+        if (d.ok && what === 'log') {
+          // 日志清空后局部刷新
+          var cl = document.querySelector('.log-content');
+          if (cl) cl.innerHTML = '';
+          var cs = document.querySelector('.toolbar .stat');
+          if (cs) cs.textContent = '共 0 行 · 每页 {{ per_page }} 行 · 第 1 / 1 页';
+        }
+        if (d.ok && what === 'history') {
+          setTimeout(function() { location.reload(); }, 800);
+        }
+      });
+  }
+  // 自动刷新日志（默认开启）：仅局部替换日志内容与分页，不整页跳转
+  (function () {
+    var AUTO_MS = 5000;
+    var timer = null;
+    function refreshLog() {
+      fetch(window.location.pathname + window.location.search, { cache: 'no-store' })
+        .then(function (r) { return r.text(); })
+        .then(function (html) {
+          var doc = new DOMParser().parseFromString(html, 'text/html');
+          var nl = doc.querySelector('.log-content');
+          var cl = document.querySelector('.log-content');
+          if (nl && cl) {
+            var prev = cl.scrollTop;
+            cl.innerHTML = nl.innerHTML;
+            cl.scrollTop = prev;
+          }
+          var ns = doc.querySelector('.toolbar .stat');
+          var cs = document.querySelector('.toolbar .stat');
+          if (ns && cs) cs.textContent = ns.textContent;
+          var np = doc.querySelector('.pager');
+          var cp = document.querySelector('.pager');
+          if (np && cp) cp.outerHTML = np.outerHTML;
+        })
+        .catch(function () { /* 忽略瞬时网络错误 */ });
+    }
+    function start() { if (!timer) timer = setInterval(refreshLog, AUTO_MS); }
+    function stop() { if (timer) { clearInterval(timer); timer = null; } }
+    var cb = document.getElementById('auto-refresh');
+    if (cb) {
+      cb.addEventListener('change', function () { cb.checked ? start() : stop(); });
+      if (cb.checked) start();  // 默认开启
+    }
+  })();
+
+  pollIfRunning();
+</script>
+{% endblock %}

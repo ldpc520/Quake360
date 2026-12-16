@@ -1,0 +1,23 @@
+# 构建/运行时不需要带进镜像的文件
+venv/
+__pycache__/
+*.pyc
+*.pyo
+# 运行时数据（数据库由 init_db 自动创建，且应通过卷持久化）
+data/
+*.db
+# 日志与临时
+server.log
+*.log
+*.bak
+# 版本控制（镜像里不需要）
+.git/
+.gitignore
+# Windows 专用启动脚本（容器内不用）
+run.bat
+# 敏感文件：配置（含密码哈希/API Key）与会话密钥绝不进镜像，
+# 运行时在 data 卷里生成/持久化（data/config.ini、data/.secret_key）
+config.ini
+.secret_key
+.token_state.json
+tests/

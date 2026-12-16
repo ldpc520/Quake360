@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}历史记录{% endblock %}
+{% block nav %}
+<nav class="nav">
+  <span class="brand">组播IP监控</span>
+  <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="{{ url_for('history') }}" class="active">历史</a>
+  <a href="{{ url_for('config') }}">配置</a>
+  <a href="{{ url_for('logs') }}">日志</a>
+  <span class="spacer"></span>
+  <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
+</nav>
+{% endblock %}
+{% block content %}
+<h2>每日验证历史</h2>
+<p class="hint">每天对所有存档 IP 拉流验证一次并记录；连续 3 天失效的会被删除（状态显示为 deleted）。</p>
+<div class="toolbar" style="margin-bottom:12px">
+  <span class="stat">共 {{ total }} 条记录</span>
+  <button class="btn btn-sm btn-danger" onclick="doClear('history')">清空历史</button>
+</div>
+<table class="grid">
+  <thead>
+    <tr><th>日期</th><th>IP:端口</th><th>地区</th><th>状态</th><th>速度(ms)</th></tr>
+  </thead>
+  <tbody>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.log_date }}</td>
+      <td class="url">{{ r.ip }}:{{ r.port }}</td>
+      <td>{{ r.region }}</td>
+      <td>
+        {% if r.status == 'valid' %}<span class="badge ok">有效</span>
+        {% elif r.status == 'invalid' %}<span class="badge bad">失效</span>
+        {% elif r.status == 'deleted' %}<span class="badge del">已删除</span>
+        {% else %}<span class="badge">{{ r.status }}</span>{% endif %}
+      </td>
+      <td>{{ r.speed_ms if r.speed_ms is not none else '-' }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="empty">暂无历史记录</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+
+{% set start_page, end_page = pager_window(page, total_pages) %}
+<div class="pager">
+  {% if page > 1 %}
+  <a class="pager-btn" href="{{ url_for('history', page=1) }}">首页</a>
+  {% else %}
+  <span class="pager-btn disabled">首页</span>
+  {% endif %}
+
+  {% if page > 1 %}
+  <a href="{{ url_for('history', page=page-1) }}">&lt;&lt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&lt;&lt;</span>
+  {% endif %}
+
+  {% for p in range(start_page, end_page + 1) %}
+    {% if p == page %}
+    <span class="pager-btn current">{{ p }}</span>
+    {% else %}
+    <a class="pager-btn" href="{{ url_for('history', page=p) }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+
+  {% if page < total_pages %}
+  <a href="{{ url_for('history', page=page+1) }}">&gt;&gt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&gt;&gt;</span>
+  {% endif %}
+
+  <span class="pager-info">Pages: {{ page }}/{{ total_pages }}</span>
+
+  <form class="pager-go" onsubmit="return goPage(this)">
+    <input type="number" name="page" min="1" max="{{ total_pages }}" value="{{ page }}">
+    <button type="submit">Go</button>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  function goPage(form) {
+    var p = parseInt(form.page.value, 10);
+    if (!p || p < 1 || p > {{ total_pages }}) return false;
+    var url = new URL(window.location.href);
+    url.searchParams.set('page', p);
+    window.location.href = url.toString();
+    return false;
+  }
+  function doClear(what) {
+    if (!window.confirm('确定要清空所有历史记录吗？此操作不可撤销。')) return;
+    var csrf = '';
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (meta) csrf = meta.getAttribute('content');
+    fetch('/clear_' + what, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': csrf },
+    })
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        alert(d.msg);
+        if (d.ok) location.reload();
+      });
+  }
+</script>
+{% endblock %}

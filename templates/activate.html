@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}服务器激活{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<div class="login-wrap">
+  <form class="login-card" method="post" action="{{ url_for('activate') }}">
+    <h1>服务器激活</h1>
+    <p class="sub">首次启动需进行 Token 认证</p>
+    {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="text" name="token" placeholder="请输入授权令牌" autocomplete="off" autofocus>
+    <button type="submit" class="btn btn-primary">激活</button>
+  </form>
+</div>
+{% endblock %}

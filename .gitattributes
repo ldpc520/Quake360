@@ -1,0 +1,16 @@
+# 强制仓库内所有文本文件以 LF 换行（适配 Docker/Linux 运行环境）
+* text=auto eol=lf
+
+# 明确标记为文本，避免被误判为二进制
+*.py text
+*.html text
+*.css text
+*.js text
+*.ini text
+*.yml text
+*.yaml text
+*.json text
+*.md text
+*.sh text
+*.bat text
+*.txt text

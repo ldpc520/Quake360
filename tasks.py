@@ -1,0 +1,431 @@
+"""采集 / 验证 编排任务
+
+采集流程：
+  1. 遍历 config 中每个地区
+  2. 用 Quake 360 API 搜索 udpxy 服务器，提取 ip:port（免费账户每页最多 50 条）
+  3. 用该地区对应的组播ID 构造播放地址并 aiohttp 拉流验证
+  4. 有效者入库；全部记录每日日志；生成当日历史存档
+
+验证流程（每天一次）：
+  对所有已存档 IP 重新拉流验证；连续 3 天失效则删除。
+"""
+import asyncio
+import logging
+import threading
+import os
+import random
+from datetime import date
+
+from config_manager import (
+    atomic_write_text, get_regions, get_quake_config, load_config, get_sources,
+)
+from quake_scraper import (
+    scrape_query, fill_query, make_session, get_user_info,
+    _extract_quota_info, _norm_channel_url, check_reachable,
+    probe_hotel_channels,
+)
+from validator import validate_batch, measure_batch, check_m3u8_batch
+from db import (
+    init_db, add_or_update_ip, update_validation, delete_ip,
+    get_all_ips, log_daily, update_live_status, delete_live_bad,
+    delete_hotel_roots_without_channels, get_hotel_channels, get_ips_export_valid,
+    get_stream_check_ips,
+)
+
+logger = logging.getLogger(__name__)
+
+# 全局任务互斥锁：手动/定时触发的采集、验证、断流检测、清理互斥，
+# 重复触发直接跳过（抛 TaskBusy），避免并发写库与重复计数。
+_task_lock = threading.Lock()
+
+
+class TaskBusy(Exception):
+    """已有任务在运行，本次触发被跳过。"""
+
+
+def _guarded(fn):
+    def wrapper(*args, **kwargs):
+        if not _task_lock.acquire(blocking=False):
+            raise TaskBusy('已有任务在运行，本次已跳过')
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _task_lock.release()
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+# 线程局部事件循环：复用 loop，避免每次 asyncio.run 反复 new/close 的开销；
+# 每个线程持有独立 loop，规避同一 loop 跨线程 run_until_complete 的冲突。
+_loop_local = threading.local()
+
+
+def run_async(coro):
+    loop = getattr(_loop_local, 'loop', None)
+    if loop is None or loop.is_closed():
+        loop = asyncio.new_event_loop()
+        _loop_local.loop = loop
+    return loop.run_until_complete(coro)
+
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+# 存档放 data/ 下：Docker 部署时 data 是持久卷，容器重建不丢存档
+ARCHIVE_DIR = os.path.join(BASE, 'data', 'archive')
+
+
+def _today():
+    return date.today().isoformat()
+
+
+def _check_quota_budget(quake, required_calls):
+    """采集前检查 Quake 本月剩余查询额度。返回 (ok, reason)。
+    注意：Quake 发起搜索消耗的是『月度查询额度』(quota_remain)，
+    credits 是查看结果详情的深度积分，不影响能否发起查询，故不再据此拦截。"""
+    if not quake.get('quota_precheck'):
+        return True, 'precheck disabled'
+    if required_calls <= 0:
+        return True, 'no work'
+    ok, msg, info = get_user_info(quake.get('api_key', ''))
+    if not ok:
+        return False, f'额度检查失败：{msg}（将跳过本次采集）'
+    extracted = _extract_quota_info(info or {})
+    reasons = []
+    qr = extracted.get('quota_remain')
+    if qr is not None:
+        try:
+            if int(qr) < required_calls:
+                reasons.append(
+                    f'本月剩余查询额度 {qr} < 本次需要 {required_calls} 次'
+                )
+        except (TypeError, ValueError):
+            pass
+    if reasons:
+        return False, '；'.join(reasons) + '，跳过本次采集以免无效请求'
+    return True, msg
+
+
+@_guarded
+def run_scrape():
+    init_db()
+    cleaned = delete_hotel_roots_without_channels()
+    if cleaned:
+        logger.info(f'[scrape] 清理 {cleaned} 条无频道明细的酒店设备记录')
+    cp = load_config()
+    quake = get_quake_config(cp)
+    timeout = cp.getint('general', 'validate_timeout', fallback=8)
+    api_key = quake['api_key']
+    page_size = quake['page_size']
+    max_pages = quake['max_pages']
+    geo_field = quake['geo_field']
+    regions = get_regions(cp)
+    sources = [s for s in get_sources(cp) if s.get('enabled', True)]
+    disabled_names = [s['name'] for s in get_sources(cp) if not s.get('enabled', True)]
+    today = _today()
+    found_valid = []
+
+    if not api_key:
+        logger.warning('[scrape] 未配置 api_key，请先在「配置」页填写 Quake API Key')
+        return found_valid
+    if not regions:
+        logger.warning('[scrape] 未配置任何地区，跳过采集')
+        return found_valid
+    if not sources:
+        if disabled_names:
+            logger.warning(f'[scrape] 全部来源已禁用（{", ".join(disabled_names)}），跳过采集')
+        else:
+            logger.warning('[scrape] 未配置任何搜索来源，跳过采集')
+        return found_valid
+
+    valid_regions = [info for info in regions.values() if info.get('multicast') and info.get('enabled', True)]
+
+    # 额度预算：每个（启用来源×地区）一次搜索 × max_pages
+    queries_count = 0
+    for src in sources:
+        if '{province}' in src['query']:
+            queries_count += len(valid_regions) * max_pages
+        else:
+            queries_count += max_pages
+    budget_ok, reason = _check_quota_budget(quake, queries_count)
+    if not budget_ok:
+        logger.info(f'[scrape] {reason}')
+        return found_valid
+
+    session = make_session(api_key)
+    try:
+        return _run_scrape_sources(
+            sources, valid_regions, quake, api_key, page_size, max_pages,
+            geo_field, timeout, today, found_valid, session)
+    finally:
+        session.close()
+
+
+def _run_scrape_sources(sources, valid_regions, quake, api_key, page_size,
+                        max_pages, geo_field, timeout, today, found_valid, session):
+    # 酒店接口候选列表（按配置顺序，用于自动匹配）
+    hotel_sources = [s for s in sources if s['type'] == '酒店']
+
+    for src in sources:
+        stype = src['type']
+        has_ph = '{province}' in src['query']
+        region_list = valid_regions if has_ph else [None]
+        for rinfo in region_list:
+            try:
+                province_kw = rinfo['province_kw'] if rinfo else ''
+                multicast = rinfo['multicast'] if rinfo else ''
+                query = fill_query(src['query'], province=province_kw)
+                pairs = scrape_query(
+                    query, api_key=api_key, page_size=page_size, max_pages=max_pages,
+                    session=session, timeout=timeout,
+                    window_months=quake.get('search_window_months', 6),
+                )
+                logger.info(f'[scrape][{src["name"]}] {province_kw or "全局"} 抓到 {len(pairs)} 条')
+                if not pairs:
+                    continue
+
+                if stype == '组播':
+                    _scrape_multicast(pairs, province_kw, multicast, geo_field, timeout, today, found_valid)
+                else:
+                    _scrape_nonmulticast(src, pairs, province_kw, timeout, today, found_valid, hotel_sources)
+            except Exception as e:
+                # 单个来源/地区异常不拖垮整轮：记录后继续下一个
+                logger.exception(f'[scrape][{src["name"]}] 处理失败，跳过: {e}')
+                continue
+    archive_snapshot()
+    logger.info(f'[scrape] 本次新增/更新有效地址 {len(found_valid)} 条')
+    return found_valid
+
+
+def _scrape_multicast(pairs, province_kw, multicast, geo_field, timeout, today, found_valid):
+    meta = []
+    urls = []
+    for ip, port, geo, isp in pairs:
+        play_url = f'http://{ip}:{port}/udp/{multicast}'
+        meta.append((ip, port, province_kw, multicast, play_url, geo, isp))
+        urls.append(play_url)
+    results = run_async(validate_batch(urls, timeout=timeout))
+    for (ip, port, province_kw, multicast, play_url, geo, isp), (ok, speed) in zip(meta, results):
+        if ok:
+            add_or_update_ip(ip, port, province_kw, multicast, play_url, speed, today,
+                             geo, isp, type='组播')
+            log_daily(today, ip, port, province_kw, 'valid', speed)
+            found_valid.append(play_url)
+        else:
+            log_daily(today, ip, port, province_kw, 'invalid', None)
+
+
+def _scrape_nonmulticast(src, pairs, province_kw, timeout, today, found_valid, hotel_sources):
+    """酒店/直播代理/代理：酒店类直接探测频道接口，只有匹配到有效频道才保留；
+    直播代理/代理仍只做根路径可达性检查。"""
+    stype = src['type']
+    source_name = src.get('name')
+    for ip, port, geo, isp in pairs:
+        # 酒店类型：跳过根路径检查，直接探测智能桌面/智慧光迅等接口
+        if stype == '酒店':
+            matched_src, channels = probe_hotel_channels(ip, port, hotel_sources, timeout)
+            if not matched_src or not channels:
+                logger.warning(f'[scrape][{src["name"]}] {ip}:{port} 未匹配到酒店频道接口，跳过')
+                log_daily(today, ip, port, province_kw, 'invalid', None)
+                continue
+
+            # 规范化并筛选出真正可访问的 m3u8 频道地址（最多校验前 20 条，asyncio 并发检测，与组播一致）
+            norm_items = [(ch_name, _norm_channel_url(ch_url, ip, port))
+                          for ch_name, ch_url in channels[:20]]
+            if norm_items:
+                oks = run_async(check_m3u8_batch(
+                    [final_url for _, final_url in norm_items], timeout=5))
+            else:
+                oks = []
+            valid_channels = []
+            for (ch_name, final_url), ok in zip(norm_items, oks):
+                if ok:
+                    valid_channels.append((ch_name, final_url))
+                else:
+                    logger.warning(f'[scrape][{matched_src}] {final_url} 频道地址不可访问，丢弃')
+
+            if not valid_channels:
+                logger.warning(f'[scrape][{src["name"]}] {ip}:{port} 接口返回频道但均不可访问，跳过')
+                log_daily(today, ip, port, province_kw, 'invalid', None)
+                continue
+
+            logger.info(f'[scrape][{src["name"]}] {ip}:{port} 通过 {matched_src} 匹配到 {len(valid_channels)} 个有效频道')
+            dev_url = f'http://{ip}:{port}/'
+            add_or_update_ip(ip, port, province_kw, '', dev_url, 0, today, geo, isp,
+                             type=stype, source_name=matched_src)
+            log_daily(today, ip, port, province_kw, 'valid', None)
+            found_valid.append(dev_url)
+
+            for ch_name, final_url in valid_channels:
+                add_or_update_ip(ip, port, province_kw, '', final_url, 0, today, geo, isp,
+                                 type=stype, channel=ch_name, source_ip=ip, source_port=port,
+                                 source_name=matched_src)
+                log_daily(today, ip, port, province_kw, 'valid', None)
+                found_valid.append(final_url)
+            continue
+
+        # 非酒店类型：根路径可达即保留
+        if not check_reachable(ip, port, timeout):
+            log_daily(today, ip, port, province_kw, 'invalid', None)
+            continue
+        dev_url = f'http://{ip}:{port}/'
+        add_or_update_ip(ip, port, province_kw, '', dev_url, 0, today, geo, isp,
+                         type=stype, source_name=source_name)
+        log_daily(today, ip, port, province_kw, 'valid', None)
+        found_valid.append(dev_url)
+
+
+def _resolve_validate_url(r):
+    """酒店设备根记录没有可播放 URL，随机抽取一条频道用于验证。
+
+    优先抽有效频道；若设备当前所有频道都已失效（valid_only 返回空），
+    退而求其次抽样任意频道（含曾失效）去探测，确保整台设备仍被检测，
+    不会被静默排除。"""
+    if r.get('type') == '酒店' and not r.get('channel'):
+        channels = get_hotel_channels(r['ip'], r['port'], valid_only=True)
+        if not channels:
+            channels = get_hotel_channels(r['ip'], r['port'], valid_only=False)
+        if channels:
+            ch = random.choice(channels)
+            return ch['play_url'], ch['id']
+        return None, None
+    return r['play_url'], r['id']
+
+
+@_guarded
+def run_validate():
+    init_db()
+    cp = load_config()
+    timeout = cp.getint('general', 'validate_timeout', fallback=8)
+    today = _today()
+    ips = get_all_ips()
+    if not ips:
+        logger.warning('[validate] 无存档 IP，跳过')
+        return
+
+    # 酒店根记录不直接验证，改验证其随机一条频道
+    validate_items = []
+    for r in ips:
+        url, ch_id = _resolve_validate_url(r)
+        if url:
+            validate_items.append((r, url, ch_id))
+
+    urls = [item[1] for item in validate_items]
+    results = run_async(validate_batch(urls, timeout=timeout))
+
+    to_delete = []
+    for (r, url, ch_id), (ok, speed) in zip(validate_items, results):
+        if ok:
+            update_validation(r['id'], 'valid', speed, 0, today)
+            if ch_id:
+                update_validation(ch_id, 'valid', speed, 0, today)
+            log_daily(today, r['ip'], r['port'], r['region'], 'valid', speed)
+        else:
+            # 连续失效按天计数：同一天多轮验证只计一次，
+            # 避免 validate_hours 一天多个时段时一天内就删掉。
+            if r.get('last_fail_date') == today:
+                fails = r['consecutive_fails']
+            else:
+                fails = r['consecutive_fails'] + 1
+            if ch_id and ch_id != r['id']:
+                # 酒店根失败同步频道状态（此前只在成功时同步）
+                update_validation(ch_id, 'invalid', None, fails, today)
+            if fails >= 3:
+                to_delete.append(r['id'])
+                log_daily(today, r['ip'], r['port'], r['region'], 'deleted', None)
+                logger.warning(f'[validate] {url} 连续 {fails} 天失效，删除')
+            else:
+                update_validation(r['id'], 'invalid', None, fails, today)
+                log_daily(today, r['ip'], r['port'], r['region'], 'invalid', None)
+
+    for id_ in to_delete:
+        delete_ip(id_)
+    archive_snapshot()
+
+
+@_guarded
+def run_stream_check():
+    """断流/卡顿检测：对首页当前地址列表中的有效地址持续拉流测速，标注 有效/断流/卡顿。
+    酒店设备根记录改测其随机一条有效频道；不单独检测酒店频道明细，避免工作量膨胀。"""
+    init_db()
+    cp = load_config()
+    timeout = cp.getint('general', 'validate_timeout', fallback=8)
+    window = cp.getint('general', 'measure_seconds', fallback=5)
+    slow_kbps = cp.getint('general', 'slow_kbps', fallback=800)
+    today = _today()
+    ips = get_stream_check_ips()
+    if not ips:
+        logger.warning('[streamcheck] 无有效地址，跳过')
+        return 0, 0, 0
+
+    check_items = []
+    for r in ips:
+        url, ch_id = _resolve_validate_url(r)
+        if url:
+            check_items.append((r, url, ch_id))
+
+    urls = [item[1] for item in check_items]
+    results = run_async(
+        measure_batch(urls, timeout=timeout, window=window, slow_kbps=slow_kbps)
+    )
+    valid_n = broken_n = slow_n = 0
+    for (r, url, ch_id), m in zip(check_items, results):
+        status = m['status']
+        speed = m['speed_ms']
+        kbps = m['kbps']
+        # 更新被解析的记录本身：酒店根记录也在这里更新，
+        # 否则设备列表里该酒店设备会一直显示「未检测」。
+        update_live_status(r['id'], status, speed, kbps, today)
+        # 若本次解析到的是某条频道明细（酒店根记录随机抽样到频道），同步更新该频道
+        if ch_id and ch_id != r['id']:
+            update_live_status(ch_id, status, speed, kbps, today)
+        if status == 'valid':
+            valid_n += 1
+        elif status == 'slow':
+            slow_n += 1
+        else:
+            broken_n += 1
+    logger.info(f'[streamcheck] 完成：{valid_n} 条正常，{broken_n} 条断流，{slow_n} 条卡顿')
+    return valid_n, broken_n, slow_n
+
+
+@_guarded
+def run_cleanup():
+    """清理：批量删除当前有效地址中的卡顿与断流（不影响每日失效删除逻辑）。"""
+    init_db()
+    n = delete_live_bad()
+    archive_snapshot()
+    logger.warning(f'[cleanup] 删除 {n} 条卡顿/断流地址')
+    return n
+
+
+def archive_snapshot():
+    """把当日有效地址快照写入 archive/YYYY-MM-DD.json（历史存档）。"""
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    today = _today()
+    # 用与导出一致的「可播放有效地址」集合：排除卡顿/断流，以及酒店设备根记录（非播放流）
+    rows = get_ips_export_valid()
+    payload = {
+        'date': today,
+        'count': len(rows),
+        'items': [
+            {
+                'ip': r['ip'],
+                'port': r['port'],
+                'region': r['region'],
+                'multicast': r['multicast'],
+                'play_url': r['play_url'],
+                'speed_ms': r['speed_ms'],
+                'type': r.get('type') or '组播',
+                'channel': r.get('channel'),
+                'source_ip': r.get('source_ip'),
+                'source_port': r.get('source_port'),
+                'first_seen': r['first_seen'],
+                'last_seen': r['last_seen'],
+            }
+            for r in rows
+        ],
+    }
+    path = os.path.join(ARCHIVE_DIR, f'{today}.json')
+    import json
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2),
+                      mode=0o644)
+    logger.info(f'[archive] 已写入 {path}（{len(rows)} 条）')
+    return path

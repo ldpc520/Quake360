@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}登录{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<div class="login-wrap">
+  <form class="login-card" method="post" action="{{ url_for('login') }}">
+    <h1>组播IP监控</h1>
+    <p class="sub">请输入访问密码</p>
+    {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="password" name="password" placeholder="密码" autofocus>
+    <button type="submit" class="btn btn-primary">登录</button>
+  </form>
+</div>
+{% endblock %}

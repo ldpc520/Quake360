@@ -1,0 +1,142 @@
+# IPTV 组播地址自动采集与监控系统
+
+基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面。打包为 Docker 镜像，可一键部署于云服务器或局域网。
+
+## 功能
+
+- **自动采集**：按 `[sources]` 配置的多套 Quake 360 查询语法，定时从 Quake 抓取各地区 udpxy / 酒店设备 / 直播代理等资产，拼接播放地址。
+- **拉流验证与测速**：aiohttp 并发拉流，快速首包检测 + 持续拉流测速。
+- **断流 / 卡顿检测**：对地址列表中的有效地址持续拉流，区分 **有效 / 断流 / 卡顿** 三种状态（卡顿 = 连得上但持续码率低于 `slow_kbps` 阈值）。酒店设备根记录会抽样其名下频道实测，但不逐条检测频道明细，避免工作量膨胀。
+- **Web 管理界面**：
+  - 有效地址列表，支持按地区 / 类型筛选、排序
+  - 复制**完整播放地址**（如 `http://ip:port/udp/组播ID:端口`）
+  - 调用 PotPlayer 播放（`potplayer://` 协议）
+  - 一键导出 M3U / TXT
+  - 清理断流 / 卡顿地址、在线编辑配置、历史存档与日志查看
+
+## 目录结构
+
+```
+app.py              启动入口（绑定 0.0.0.0:6605，初始化数据库/令牌/调度器）
+config.ini          示例配置（密码留空=初始密码；Docker 实际配置生成在 data/config.ini）
+netguard.py         出网安全护栏（SSRF 公网校验、重定向逐跳校验、响应体上限）
+config_manager.py   配置读写与表单校验
+db.py               SQLite 管理（ips / daily_log 两表）
+tasks.py            采集 / 验证 / 断流检测 / 清理任务编排
+validator.py        拉流验证与持续码率测量
+quake_scraper.py    Quake 360 API 封装与酒店频道接口解析
+token_auth.py       服务器级 Token 激活闸门（详见下文「首次启动」）
+scheduler_setup.py  APScheduler 调度
+templates/ static/  前端页面与静态资源
+Dockerfile          Docker 构建
+docker-compose.yml  一键运行
+.github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
+```
+
+## 方式一：Docker Compose（最简单）
+
+```bash
+services:
+  iptv-monitor:
+    image: ken01982/quake360:latest
+    container_name: iptv-q360
+    ports:
+      - "6605:6605"
+    volumes:
+      - /vol1/1000/docker/auto-scan/data:/app/data
+    restart: unless-stopped
+
+# 浏览器访问 http://<服务器IP>:6605
+```
+
+数据持久化在 `./data`：`config.ini`（首次启动自动生成）、`iptv.db`、`.secret_key`、令牌状态与 `archive/` 存档，容器重建不丢。镜像内不含 `config.ini`/`.secret_key`（`.dockerignore` 已排除），密码哈希与 API Key 不会进公开镜像。
+
+> **旧版升级注意**：新版配置改存 `data/config.ini`。从旧镜像升级前，请先把旧容器里的 `/app/config.ini` 拷到宿主机 `data/` 目录（`docker cp iptv-monitor:/app/config.ini ./data/config.ini`），否则会生成默认配置（初始密码 123456、API Key 为空）。
+
+容器以非 root 用户（uid 10001）运行，宿主机 `data` 目录需可被该用户写入：
+
+```bash
+mkdir -p data && sudo chown -R 10001:10001 data
+```
+
+## 首次启动与 Token 激活
+
+本系统带**服务器级 Token 激活**机制（防止未授权部署）：
+
+1. 首次启动后，访问任何页面都会被重定向到 `/activate`。
+2. 在 `config.ini` 的 `token_url` 指向的远端文件内容，即为当前授权令牌；将其填入 `/activate` 完成**一次性激活**。
+3. 激活后用初始密码 `123456` 登录，系统会强制要求先改成至少 8 位的新密码，改完才能访问其它页面（任意设备，无需再次激活）。
+4. 每天 0:00 会自动校验远端令牌是否变化；一旦变化则作废并要求重新激活，并使所有已登录会话失效。
+
+> 令牌地址由 `general.token_url` 配置（默认值见 `config_manager.py` 的 `DEFAULT_CONFIG`）。该机制用于授权/远程停用控制，不应被视为唯一的安全边界——请配合下方「安全建议」部署。
+
+## 方式二：手动构建 / 运行
+
+```bash
+docker build -t iptv-monitor .
+docker run -d -p 6605:6605 -v "$PWD/data:/app/data" --name iptv-monitor iptv-monitor
+```
+
+Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依赖后启动）。
+
+## 方式三：GitHub Actions 自动打包镜像（GHCR + Docker Hub）
+
+1. 把本仓库推送到 GitHub（`git push` 到 `main` 分支或打 `vX.Y.Z` 标签）。
+2. 工作流 `.github/workflows/docker-image.yml` 会自动构建镜像并**同时推送**到两个 registry：
+   - **GitHub Container Registry**：`ghcr.io/<你的用户名>/<仓库名>`
+   - **Docker Hub**：`docker.io/<你的DockerHub用户名>/<仓库名>`
+3. 首次使用需配置：
+   - 仓库 **Settings → Actions → General → Workflow permissions** 勾选 `Read and write permissions`（用于推送 GHCR）。
+   - 仓库 **Settings → Secrets and variables → Actions → Repository secrets** 新增两个密钥：
+     - `DOCKERHUB_USERNAME`：你的 Docker Hub 用户名
+     - `DOCKERHUB_TOKEN`：Docker Hub 的 Access Token（在 hub.docker.com → Account Settings → Security 生成，不要用密码）
+4. 拉取运行（任选其一）：
+   ```bash
+   # 从 GHCR
+   docker pull ghcr.io/<用户名>/<仓库名>:main
+   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" ghcr.io/<用户名>/<仓库名>:main
+
+   # 从 Docker Hub
+   docker pull <DockerHub用户名>/<仓库名>:latest
+   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" <DockerHub用户名>/<仓库名>:latest
+   ```
+
+## 配置说明（config.ini）
+
+配置文件由程序首次运行时自动生成：Docker 部署生成在 `data/config.ini`，本地运行用项目根 `config.ini`（示例，密码留空）。也可用环境变量 `CONFIG_PATH` 指定路径。主要配置项：
+
+| 配置项 | 位置 | 说明 |
+|---|---|---|
+| `password` | `[general]` | Web 登录密码，留空=初始密码 `123456`，首次登录强制改成至少 8 位；保存后以哈希存储 |
+| `bind_host` | `[general]` | 监听地址。`0.0.0.0` 监听所有网卡（云/局域网可访问）；仅本机访问改回 `127.0.0.1` |
+| `token_url` | `[general]` | 服务器级授权令牌文件地址（见「首次启动」） |
+| `auto_scrape` | `[general]` | `true` 开启每日定时采集；`false` 仅手动采集，节省 Quake API 积分 |
+| `scrape_times_per_day` | `[general]` | 每天采集次数，平均分配到 24 小时 |
+| `validate_hours` | `[general]` | 每日全量验证的整点（逗号分隔，如 `3`） |
+| `validate_timeout` | `[general]` | 单条拉流验证超时（秒，默认 8） |
+| `measure_seconds` | `[general]` | 断流/卡顿检测持续拉流秒数（默认 30） |
+| `slow_kbps` | `[general]` | 卡顿判定码率阈值 Kbps（默认 800；SD≈1000–2000，HD≈4000–8000） |
+| `api_key` | `[quake]` | Quake 360 的 API Key（必填，免费账户每月约 6000 次额度） |
+| `service_query` | `[quake]` | 默认匹配 udpxy 的查询片段 |
+| `page_size` / `max_pages` | `[quake]` | 每页条数（≤50）/ 翻页数 |
+| `search_window_months` | `[quake]` | 仅返回该时间窗口内的资产（0 = 不限制） |
+| `quota_precheck` | `[quake]` | 采集前自动检查 Quake 剩余额度，不足时跳过并告警 |
+| `[regions]` | — | `省份关键词 = 组播ID:端口`，末尾可加 `| true/false` 控制是否参与采集 |
+| `[sources]` | — | 多套 Quake 搜索语法：`来源名 = 类型 | 查询语句 | 频道列表接口模板(可选) | 是否启用`。类型取值：`组播 | 酒店 | 直播代理 | 代理`；查询支持 `{province}` 等占位符，按 `[regions]` 省份逐个替换搜索 |
+
+> 配置可在 Web 界面「配置」页在线修改并保存，无需手动编辑文件。
+
+## 安全建议
+
+- 初始密码 `123456` 首次登录会被强制修改（至少 8 位）；登录连续失败 5 次同 IP 锁定 5 分钟。
+- 若部署在公网，`bind_host` 建议设为 `127.0.0.1` 并配合 Nginx/Caddy 反向代理 + HTTPS + 访问认证；或在云安全组 / 防火墙仅放行可信 IP。HTTPS 下会话 Cookie 自动带 Secure（也可设环境变量 `FLASK_COOKIE_SECURE=1` 强制）。
+- 默认 `bind_host = 0.0.0.0` 会监听所有网卡，请确保已改强密码。
+- `data/config.ini` 含密码哈希与 `api_key` 等敏感信息，不要提交到版本库或打包进镜像（`.dockerignore` 已排除 `config.ini`/`.secret_key`）。
+- 采集/验证的出网请求只允许公网 http/https 地址，私网/回环/保留地址与重定向到内网都会被拦截。
+
+## 注意
+
+- 服务端口为 **6605**，反向代理 / 防火墙需放行。
+- 播放依赖本地 PotPlayer（`potplayer://` 协议）。
+- 数据库由程序首次运行时自动创建（`init_db`），无需预置。
+- 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；也可在 Web 界面手动触发。

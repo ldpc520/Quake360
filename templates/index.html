@@ -1,0 +1,189 @@
+{% extends "base.html" %}
+{% block title %}有效组播地址{% endblock %}
+{% block nav %}
+<nav class="nav">
+  <span class="brand">组播IP监控</span>
+  <a href="{{ url_for('index') }}" class="active">地址列表</a>
+  <a href="{{ url_for('history') }}">历史</a>
+  <a href="{{ url_for('config') }}">配置</a>
+  <a href="{{ url_for('logs') }}">日志</a>
+  <span class="spacer"></span>
+  <button class="btn" id="btn-scrape" onclick="doAction('scrape')">手动采集</button>
+  <button class="btn" id="btn-validate" onclick="doAction('validate')">手动验证</button>
+  <button class="btn" id="btn-streamcheck" onclick="doAction('streamcheck')">断流检测</button>
+  <button class="btn" id="btn-quota" onclick="queryQuota()">额度查询</button>
+  <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
+</nav>
+{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <form method="get" action="{{ url_for('index') }}" class="filter">
+    <select name="region" onchange="this.form.submit()">
+      <option value="">全部地区</option>
+      {% for r in regions %}
+      <option value="{{ r }}" {% if r == region %}selected{% endif %}>{{ r }}</option>
+      {% endfor %}
+    </select>
+    <select name="type" onchange="this.form.submit()">
+      <option value="">全部类型</option>
+      {% for t in types %}
+      <option value="{{ t }}" {% if t == type_filter %}selected{% endif %}>{{ t }}</option>
+      {% endfor %}
+    </select>
+    <input type="hidden" name="sort" value="{{ sort_col }}">
+    <input type="hidden" name="sort_order" value="{{ sort_order }}">
+    <input type="hidden" name="per_page" value="{{ per_page }}">
+  </form>
+  <div class="export-group">
+    <select id="export-scope" class="export-scope">
+      <option value="valid">仅有效</option>
+      <option value="all">全部（包含失效）</option>
+    </select>
+    <button class="btn btn-sm" onclick="exportData('m3u')">导出 M3U</button>
+    <button class="btn btn-sm" onclick="exportData('txt')">导出 TXT</button>
+    <button class="btn btn-sm btn-danger" id="btn-cleanup" onclick="doAction('cleanup', '确定要删除当前所有「卡顿」与「断流」地址吗？此操作不可撤销。')">清理卡顿/断流</button>
+  </div>
+  <label class="per-page">每页
+    <select onchange="jumpPerPage(this.value)">
+      {% for n in (10, 20, 30, 40, 50) %}
+      <option value="{{ n }}" {% if per_page == n %}selected{% endif %}>{{ n }}</option>
+      {% endfor %}
+    </select>
+    条
+  </label>
+  <span class="stat">共 {{ total }} 条有效地址{% if broken %} · <span class="stat-broken">{{ broken }} 条断流</span>{% endif %}{% if slow %} · <span class="stat-slow">{{ slow }} 条卡顿</span>{% endif %}</span>
+  <span class="status" id="task-status">{{ task.msg or '' }}</span>
+</div>
+
+<div class="quota-card" id="quota-card" style="display:none">
+  <div class="quota-head">
+    <span class="quota-title">Quake 账号额度</span>
+    <button class="btn btn-sm btn-ghost" onclick="document.getElementById('quota-card').style.display='none'">关闭</button>
+  </div>
+  <div class="quota-body" id="quota-body">查询中…</div>
+</div>
+
+<div class="table-wrap">
+<table class="grid">
+  <thead>
+    <tr>
+      <th data-col="idx">#</th>
+      <th data-col="url"><a class="sort-head {% if sort_col == 'play_url' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='play_url', sort_order=('desc' if sort_col == 'play_url' and sort_order == 'asc' else 'asc')) }}">播放地址</a></th>
+      <th data-col="geo"><a class="sort-head {% if sort_col == 'geo' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='geo', sort_order=('desc' if sort_col == 'geo' and sort_order == 'asc' else 'asc')) }}">归属地</a></th>
+      <th data-col="channel">频道</th>
+      <th data-col="speed"><a class="sort-head {% if sort_col == 'speed_ms' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='speed_ms', sort_order=('desc' if sort_col == 'speed_ms' and sort_order == 'asc' else 'asc')) }}">延迟</a></th>
+      <th data-col="status"><a class="sort-head {% if sort_col == 'live_status' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='live_status', sort_order=('desc' if sort_col == 'live_status' and sort_order == 'asc' else 'asc')) }}">状态</a></th>
+      <th data-col="actions">操作</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td class="idx-cell">{{ (page - 1) * per_page + loop.index }}</td>
+      <td class="url" title="{{ row.play_url }}">
+        <span class="url-short">{{ row.play_url|ip_port }}</span>
+        <a class="url-full" href="{{ row.play_url }}" target="_blank">{{ row.play_url }}</a>
+      </td>
+      <td class="geo-cell">
+        <span class="geo-main">{{ row.geo or row.region or '-' }}</span>
+        {% if row.isp and row.isp|cn_isp %}
+        <br><span class="geo-isp">{{ row.isp|cn_isp }}</span>
+        {% endif %}
+      </td>
+      <td class="ch-cell">
+        {% if row.channel %}
+          <span class="ch-name-main">{{ row.channel|clean_ch }}</span>
+        {% elif row.source_name %}
+          <span class="ch-name-sub">{{ row.source_name }}</span>
+        {% endif %}
+        {% if row.type %}
+        <span class="type-tag type-{{ row.type }}">{{ row.type }}</span>
+        {% endif %}
+      </td>
+      <td class="speed-cell">
+        {% if row.speed_ms is not none %}
+        <span class="speed-val">{{ row.speed_ms }}</span><span class="speed-unit">ms</span>
+        {% else %}
+        <span class="speed-na">-</span>
+        {% endif %}
+      </td>
+      {% if row.live_status == 'broken' %}
+      <td><span class="badge bad">断流</span></td>
+      {% elif row.live_status == 'slow' %}
+      <td><span class="badge warn" title="持续码率 {{ row.live_kbps if row.live_kbps is not none else '-' }} Kbps">卡顿</span></td>
+      {% elif row.live_status == 'valid' %}
+      <td><span class="badge ok">有效</span></td>
+      {% else %}
+      <td><span class="badge muted">未检测</span></td>
+      {% endif %}
+      <td class="action-cell">
+        <button class="btn-icon" title="复制完整播放地址" data-url="{{ row.play_url }}" onclick="copyText(this.getAttribute('data-url'))">📋</button>
+        <a class="btn-icon btn-icon-play" title="播放" href="potplayer://{{ row.play_url }}" target="_blank">▶</a>
+        <form method="post" action="{{ url_for('delete_single', id_=row.id, next=request.full_path) }}" class="del-form-inline" onsubmit="return confirm('确定删除该地址？');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn-icon btn-icon-del" title="删除">🗑</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7" class="empty">暂无有效地址，点击「手动采集」试试</td></tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+
+{% set start_page, end_page = pager_window(page, total_pages) %}
+<div class="pager">
+  {% if page > 1 %}
+  <a class="pager-btn" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort=sort_col, sort_order=sort_order) }}">首页</a>
+  {% else %}
+  <span class="pager-btn disabled">首页</span>
+  {% endif %}
+
+  {% if page > 1 %}
+  <a href="{{ url_for('index', page=page-1, region=region, type=type_filter, per_page=per_page, sort=sort_col, sort_order=sort_order) }}">&lt;&lt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&lt;&lt;</span>
+  {% endif %}
+
+  {% for p in range(start_page, end_page + 1) %}
+    {% if p == page %}
+    <span class="pager-btn current">{{ p }}</span>
+    {% else %}
+    <a class="pager-btn" href="{{ url_for('index', page=p, region=region, type=type_filter, per_page=per_page, sort=sort_col, sort_order=sort_order) }}">{{ p }}</a>
+    {% endif %}
+  {% endfor %}
+
+  {% if page < total_pages %}
+  <a href="{{ url_for('index', page=page+1, region=region, type=type_filter, per_page=per_page, sort=sort_col, sort_order=sort_order) }}">&gt;&gt;</a>
+  {% else %}
+  <span class="pager-btn disabled">&gt;&gt;</span>
+  {% endif %}
+
+  <span class="pager-info">Pages: {{ page }}/{{ total_pages }}</span>
+
+  <form class="pager-go" onsubmit="return goPage(this)">
+    <input type="number" name="page" min="1" max="{{ total_pages }}" value="{{ page }}">
+    <button type="submit">Go</button>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  function jumpPerPage(v) {
+    var p = new URLSearchParams(window.location.search);
+    p.set('per_page', v);
+    p.set('page', '1');
+    window.location.search = p.toString();
+  }
+  function goPage(form) {
+    var p = parseInt(form.page.value, 10);
+    if (!p || p < 1 || p > {{ total_pages }}) return false;
+    var url = new URL(window.location.href);
+    url.searchParams.set('page', p);
+    window.location.href = url.toString();
+    return false;
+  }
+  pollIfRunning();
+</script>
+{% endblock %}
