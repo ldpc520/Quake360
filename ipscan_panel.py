@@ -314,10 +314,21 @@ def _safe_filename(name):
     return re.sub(r'[\\/:*?"<>|]', '_', name)
 
 def get_selected_group(t, group):
-    """读取某个分组选中的节点 ip:port"""
+    """读取某个分组选中的节点 ip:port（分组名空格不敏感，兼容旧带空格任务名）"""
     f = os.path.join(DATA_DIR, f'{t}_{_safe_filename(group)}.txt')
     if not os.path.exists(f):
-        return None
+        # 旧任务名带空格、URL 已去空格时，按去空格后相等匹配
+        target = re.sub(r'\s+', '', group)
+        if os.path.isdir(DATA_DIR):
+            for fn in os.listdir(DATA_DIR):
+                if fn.startswith(f'{t}_') and fn.endswith('.txt') and '_info' not in fn:
+                    if re.sub(r'\s+', '', fn[len(t) + 1:-4]) == target:
+                        f = os.path.join(DATA_DIR, fn)
+                        break
+            else:
+                return None
+        else:
+            return None
     s = open(f, encoding='utf-8').read().strip()
     if s and re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', s):
         return s
@@ -1795,7 +1806,7 @@ function copyUrlForGroup(group){
   var selObj = selFor(ct);
   if (!selObj[group]){ toast('请先选择 ['+group+'] 节点'); return; }
   var nodeId = (info && info.id) ? info.id : (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-  var url = 'http://' + host + '/' + ct + '/' + encodeURIComponent(group) + '/' + nodeId;
+  var url = 'http://' + host + '/' + ct + '/' + group.replace(/\s+/g,'') + '/' + nodeId;
   cp(url);
   toast('['+group+'] 代理地址已复制');
 }
@@ -1821,7 +1832,7 @@ function renderBars(){
     hasAny = true;
     var info = infoObj[g] || {};
     var nodeId = info.id || (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-    var url = 'http://' + host + '/' + ct + '/' + encodeURIComponent(g) + '/' + nodeId;
+    var url = 'http://' + host + '/' + ct + '/' + g.replace(/\s+/g,'') + '/' + nodeId;
     h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
     h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px">';
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
@@ -1830,7 +1841,7 @@ function renderBars(){
     h += '<div class="gbtns" style="display:flex;gap:6px;flex-shrink:0">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">复制</button>';
     h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">清除</button>';
-    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+encodeURIComponent(g)))+'" target="_blank" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none">整套ID</a>';
+    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none">整套ID</a>';
     h += '</div></div>';
     h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
     h += '</div>';
@@ -1958,7 +1969,7 @@ function autoSelectFailed(tt){
       selObj[g] = best.ip_port;
       infoObj[g] = {ip_port: best.ip_port, id: nodeId, group: g};
       fetch('/ipscan/api/select?type='+tt+'&ip_port='+encodeURIComponent(best.ip_port)+
-            '&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(g), {method:'POST'})
+            '&id='+encodeURIComponent(nodeId)+'&group='+g.replace(/\s+/g,''), {method:'POST'})
         .then(function(r){return r.json()})
         .then(function(data){
           if (data.ok){
