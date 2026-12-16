@@ -39,8 +39,14 @@ app = Flask(__name__)
 # IP扫描整合（v1.2.0）：面板挂 /ipscan，播放重定向 /udp、/hls 保持根路径
 app.register_blueprint(ipscan_panel.bp)
 app.register_blueprint(ipscan_panel.play_bp)
-# 播放接口公开（播放器无法带登录态），其余 ipscan 面板走统一登录/Token/CSRF
+# 公开端点（v1.1.8）：根路径节点面板只公开查看/选节点/测速/整套ID，
+# 播放接口公开（播放器无法带登录态）；其余后台走统一登录/Token/CSRF
 _PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls')
+_PUBLIC_ENDPOINTS = _PLAY_ENDPOINTS + (
+    'public_panel', 'login', 'login_redirect', 'activate', 'static',
+    'ipscan.panel', 'ipscan.api_select', 'ipscan.api_speedtest',
+    'ipscan.api_speedtest_batch', 'ipscan.group_ids', 'ipscan.health',
+)
 
 
 # 版本号真源：VERSION 文件（发版时改它，页面页脚与启动日志同步显示）
@@ -172,7 +178,8 @@ def _login_record_success(ip):
 @app.before_request
 def require_token():
     """服务器级 Token 认证闸门：未激活时，除 /activate 与静态资源外全部跳转激活页。"""
-    if request.endpoint in ('activate', 'static') + _PLAY_ENDPOINTS:
+    # 公开面板与播放接口未激活也可看/选（与播放接口一致），后台仍先激活
+    if request.endpoint in _PUBLIC_ENDPOINTS and request.endpoint not in ('login', 'login_redirect'):
         return
     if not token_auth.is_activated():
         return redirect(url_for('activate'))
@@ -180,7 +187,7 @@ def require_token():
 
 @app.before_request
 def require_login():
-    if request.endpoint in ('login', 'activate', 'static') + _PLAY_ENDPOINTS:
+    if request.endpoint in _PUBLIC_ENDPOINTS:
         return
     # auth_epoch 与当前纪元不一致（Token 变化导致会话全局失效）时，视为未登录
     if not session.get('logged_in') or session.get('auth_epoch') != token_auth.current_epoch():
@@ -191,7 +198,7 @@ def require_login():
 def must_change_password():
     """仍是初始密码 123456 时，登录后只能进配置页改密（或登出），
     改成至少 8 位新密码前限制访问其它页面，避免默认口令长期裸奔。"""
-    if request.endpoint in ('login', 'activate', 'static', 'config', 'logout') + _PLAY_ENDPOINTS:
+    if request.endpoint in _PUBLIC_ENDPOINTS + ('config', 'logout'):
         return
     if session.get('logged_in') and is_default_password():
         return redirect(url_for('config', must_change='1'))
@@ -221,7 +228,13 @@ def csrf_protect():
         return 'CSRF 校验失败', 400
 
 
-@app.route('/login', methods=['GET', 'POST'])
+@app.route('/login')
+def login_redirect():
+    """旧登录路径跳转到新后台登录页。"""
+    return redirect(url_for('login'))
+
+
+@app.route('/admin.php', methods=['GET', 'POST'])
 def login():
     error = None
     if request.method == 'POST':
@@ -268,7 +281,22 @@ def logout():
     return redirect(url_for('login'))
 
 
+@app.after_request
+def _inject_public_csrf(resp):
+    # 根路径公开面板是主应用路由，蓝图的 after_request 覆盖不到，这里补注入
+    if request.endpoint == 'public_panel':
+        return ipscan_panel._inject_csrf(resp)
+    return resp
+
+
 @app.route('/')
+def public_panel():
+    """根路径公开节点面板：查看/选节点/测速无需登录，其它后台仍需登录。"""
+    _ensure_csrf_token()
+    return ipscan_panel.panel()
+
+
+@app.route('/admin')
 def index():
     try:
         page = int(request.args.get('page', 1))

@@ -414,9 +414,24 @@ NAV_CSS = r'''
 </style>
 '''
 
+def _is_logged_in():
+    if not session.get('logged_in'):
+        return False
+    try:
+        import token_auth
+        return session.get('auth_epoch') == token_auth.current_epoch()
+    except Exception:
+        return True
+
+
 def nav_bar(active):
-    """宝塔绿顶栏（与 Quake360 一致）+ IP扫描子菜单。active 为当前子页路径。"""
-    main_items = [('/', '地址列表'), ('/history', '历史'), ('/config', '配置'),
+    """宝塔绿顶栏 + IP扫描子菜单。未登录（公开面板）只显示品牌+后台登录。"""
+    if not _is_logged_in():
+        return (NAV_CSS
+                + '<nav class="topnav"><span class="brand">Quake360</span>'
+                + '<span class="spacer"></span>'
+                + '<a class="nav-link" href="/admin.php">后台登录</a></nav>')
+    main_items = [('/admin', '地址列表'), ('/history', '历史'), ('/config', '配置'),
                   ('/logs', '日志'), ('/ipscan/', 'IP扫描')]
     sub_items = [('/ipscan/', '仪表盘'), ('/ipscan/panel', '节点面板'),
                  ('/ipscan/tasks', '扫描任务'), ('/ipscan/log', '扫描日志'),
@@ -469,6 +484,8 @@ def dashboard():
 # ═══════════════════════════════════════════════════════
 @bp.route('/panel')
 def panel():
+    if not session.get('csrf_token'):
+        session['csrf_token'] = secrets.token_hex(16)
     udp_nodes, hls_nodes = collect_nodes()
     udp_groups = get_groups(udp_nodes)
     hls_groups = get_groups(hls_nodes)
@@ -484,7 +501,7 @@ def panel():
         udp_groups=udp_groups, hls_groups=hls_groups,
         sel_udp=sel_udp, sel_hls=sel_hls,
         sel_info_udp=sel_info_udp, sel_info_hls=sel_info_hls,
-        host=request.host)
+        logged_in=_is_logged_in(), host=request.host)
     return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/ipscan/panel'),
                                   body=body, host=request.host)
 
@@ -545,6 +562,8 @@ def group_ids(group):
     如分组「广东梅州电信」「广东汕尾电信」都套用 组播ID/广东电信.txt，
     列表里的 http://ip:prot/udp/... 替换为 http://选中节点ip:port/udp/...
     """
+    if not session.get('csrf_token'):
+        session['csrf_token'] = secrets.token_hex(16)
     # 1) 找列表文件：精确同名优先，其次省份(前2字)+运营商(文件名后半)匹配
     file_path = os.path.join(M3U_DIR, f'{group}.txt')
     matched = group if os.path.exists(file_path) else None
@@ -769,6 +788,16 @@ def api_select():
         return jsonify(ok=False, error='invalid type'), 400
     if not re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', ip_port):
         return jsonify(ok=False, error='invalid ip_port'), 400
+    # 公开接口收紧：只能选择已存在节点，且分组与节点名匹配，防任意写 ip:port
+    udp_nodes, hls_nodes = collect_nodes()
+    nodes = udp_nodes if t == 'udp' else hls_nodes
+    node = next((n for n in nodes
+                 if n['ip_port'] == ip_port
+                 and re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)), None)
+    if not node:
+        return jsonify(ok=False, error='节点不存在或分组不匹配'), 400
+    group = node['name']
+    node_id = (node.get('multicast') or '') if t == 'udp' else (node.get('path') or '')
 
     gsafe = _safe_filename(group)
     with open(os.path.join(DATA_DIR, f'{t}_{gsafe}.txt'), 'w', encoding='utf-8') as f:
@@ -802,6 +831,9 @@ def api_speedtest():
         return jsonify(ok=False, error='invalid type'), 400
     if not ip_port or ':' not in ip_port:
         return jsonify(ok=False, error='invalid ip_port'), 400
+    udp_nodes, hls_nodes = collect_nodes()
+    if ip_port not in {n['ip_port'] for n in udp_nodes + hls_nodes}:
+        return jsonify(ok=False, error='节点不存在'), 400
     ip, port = ip_port.split(':', 1)
     latency = tcp_ping(ip, port)
     if latency < 0:
@@ -817,6 +849,11 @@ def api_speedtest_batch():
     ip_ports = data.get('ip_ports', [])
     if not ip_ports:
         return jsonify(ok=False, error='empty list'), 400
+    udp_nodes, hls_nodes = collect_nodes()
+    known = {n['ip_port'] for n in udp_nodes + hls_nodes}
+    ip_ports = [x for x in ip_ports if x in known][:100]
+    if not ip_ports:
+        return jsonify(ok=False, error='节点不存在'), 400
 
     results_map = {}
     with ThreadPoolExecutor(max_workers=min(len(ip_ports), 20)) as executor:
@@ -1682,6 +1719,7 @@ var selHls = {{ sel_hls|tojson|safe }};
 var selInfoUdp = {{ sel_info_udp|tojson|safe }};
 var selInfoHls = {{ sel_info_hls|tojson|safe }};
 var host = '{{ host }}';
+var loggedIn = {{ 'true' if logged_in else 'false' }};
 var ct = 'udp';
 var subTab = 'all';
 
@@ -1841,7 +1879,7 @@ function renderBars(){
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
     h += '<div class="gbtns" style="display:flex;gap:6px;flex-shrink:0">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">复制</button>';
-    h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">清除</button>';
+    if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">清除</button>';
     h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none">整套ID</a>';
     h += '</div></div>';
     h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';

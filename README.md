@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.1.7**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.1.8**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -36,7 +36,7 @@ scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.1.7，页面页脚同步显示）
+VERSION             版本号（当前 v1.1.8，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -54,7 +54,8 @@ services:
       - /vol1/1000/docker/quake360/data:/app/data
     restart: unless-stopped
 
-# 浏览器访问 http://<服务器IP>:6605
+# 浏览器访问 http://<服务器IP>:6605        ← 公开节点面板（查看/选节点，无需登录）
+# 后台登录 http://<服务器IP>:6605/admin.php  ← 登录后进地址列表 /admin
 ```
 
 数据持久化在 `./data`：`config.ini`（首次启动自动生成）、`iptv.db`、`.secret_key`、令牌状态与 `archive/` 存档；IP扫描数据隔离在 `data/ipscan/`（其 `config.ini`、节点文件、`scanner.log`、`组播ID/`），容器重建不丢。镜像内不含 `config.ini`/`.secret_key`（`.dockerignore` 已排除），密码哈希与 API Key 不会进公开镜像。
@@ -62,6 +63,12 @@ services:
 > **旧版升级注意**：新版配置改存 `data/config.ini`。从旧镜像升级前，请先把旧容器里的 `/app/config.ini` 拷到宿主机 `data/` 目录（`docker cp iptv-monitor:/app/config.ini ./data/config.ini`），否则会生成默认配置（初始密码 123456、API Key 为空）。
 
 容器启动时会自动修正 `data` 目录权限并降权运行，宿主机不用做任何手动操作。
+
+## 访问路径
+
+- `/`（及 `/ipscan/panel`）：公开节点面板，无需登录，只可查看、选节点、测速、看整套ID；清除已选需登录。
+- `/admin.php`：后台登录页（旧 `/login` 自动跳转到这里）。
+- `/admin`：登录后的地址列表；历史/配置/日志及 IP扫描仪表盘、扫描任务、工具箱等全部需登录。
 
 ## 首次启动与 Token 激活
 
@@ -150,6 +157,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+
+- **v1.1.8**：访问路径调整——根路径 `/` 公开节点面板（只查看/选节点/测速/整套ID，无需登录），后台登录改 `/admin.php`（旧 `/login` 自动跳转），地址列表移到 `/admin`；清除已选及其它后台仍需登录，公开选节点/测速只允许已存在节点。
 
 - **v1.1.7**：IP扫描子菜单（仪表盘/节点面板/扫描任务…）滚动时吸顶固定，不用拉回顶部切换。
 
