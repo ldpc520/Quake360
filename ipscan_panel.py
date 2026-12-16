@@ -408,7 +408,7 @@ NAV_CSS = r'''
 .subnav .nav-link{color:#666;text-decoration:none;font-size:13px;padding:5px 12px;border-radius:6px}
 .subnav .nav-link:hover{color:#20a53a}
 .subnav .nav-link.active{color:#20a53a;font-weight:600;background:#eef7ef}
-.gbtn{font-size:13px;padding:8px 20px;border-radius:6px;border:1px solid #20a53a;background:#fff;
+.gbtn{font-size:13px;padding:6px 14px;border-radius:6px;border:1px solid #20a53a;background:#fff;
   color:#20a53a;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;
   transition:.15s;font-weight:500;line-height:1.4}
 .gbtn:hover{background:#20a53a;color:#fff}
