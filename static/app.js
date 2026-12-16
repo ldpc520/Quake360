@@ -230,3 +230,24 @@ function importTask(id, btn) {
     .catch(function(e){ flash('导入失败: ' + e.message); })
     .finally(function(){ btn.disabled = false; });
 }
+
+function toggleCheckAll(el) {
+  document.querySelectorAll('.row-check').forEach(function(c){ c.checked = el.checked; });
+}
+function importTasksBatch() {
+  var ids = Array.from(document.querySelectorAll('.row-check:checked')).map(function(c){ return parseInt(c.value, 10); });
+  if (!ids.length) { flash('请先勾选要导入的地址'); return; }
+  if (!confirm('把勾选的 ' + ids.length + ' 条播放地址批量导入到 IP扫描 的扫描任务？已存在的会自动跳过。')) return;
+  var btn = document.getElementById('btn-import-batch');
+  btn.disabled = true;
+  var csrf = document.querySelector('meta[name="csrf-token"]').content;
+  fetch('/import_tasks', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrf}, body: JSON.stringify({ids: ids})})
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      flash(d.msg || '导入完成');
+      if (d.ok) document.querySelectorAll('.row-check:checked').forEach(function(c){ c.checked = false; });
+      var all = document.getElementById('check-all'); if (all) all.checked = false;
+    })
+    .catch(function(e){ flash('批量导入失败: ' + e.message); })
+    .finally(function(){ btn.disabled = false; });
+}

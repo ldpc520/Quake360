@@ -42,6 +42,7 @@
     </select>
     <button class="btn btn-sm" onclick="exportData('m3u')">导出 M3U</button>
     <button class="btn btn-sm" onclick="exportData('txt')">导出 TXT</button>
+    <button class="btn btn-sm" id="btn-import-batch" onclick="importTasksBatch()">批量导入到扫描任务</button>
     <button class="btn btn-sm btn-danger" id="btn-cleanup" onclick="doAction('cleanup', '确定要删除当前所有「卡顿」与「断流」地址吗？此操作不可撤销。')">清理卡顿/断流</button>
   </div>
   <label class="per-page">每页
@@ -68,6 +69,7 @@
 <table class="grid">
   <thead>
     <tr>
+      <th data-col="check"><input type="checkbox" id="check-all" title="全选本页" onchange="toggleCheckAll(this)"></th>
       <th data-col="idx">#</th>
       <th data-col="url"><a class="sort-head {% if sort_col == 'play_url' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='play_url', sort_order=('desc' if sort_col == 'play_url' and sort_order == 'asc' else 'asc')) }}">播放地址</a></th>
       <th data-col="geo"><a class="sort-head {% if sort_col == 'geo' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='geo', sort_order=('desc' if sort_col == 'geo' and sort_order == 'asc' else 'asc')) }}">归属地</a></th>
@@ -80,6 +82,7 @@
   <tbody>
     {% for row in rows %}
     <tr>
+      <td class="check-cell"><input type="checkbox" class="row-check" value="{{ row.id }}"></td>
       <td class="idx-cell">{{ (page - 1) * per_page + loop.index }}</td>
       <td class="url" title="{{ row.play_url }}">
         <span class="url-short">{{ row.play_url|ip_port }}</span>
@@ -128,7 +131,7 @@
       </td>
     </tr>
     {% else %}
-    <tr><td colspan="7" class="empty">暂无有效地址，点击「手动采集」试试</td></tr>
+    <tr><td colspan="8" class="empty">暂无有效地址，点击「手动采集」试试</td></tr>
     {% endfor %}
   </tbody>
 </table>

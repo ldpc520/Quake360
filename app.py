@@ -512,12 +512,7 @@ def _safe_next(target):
     return target
 
 
-@app.route('/import_task/<int:id_>', methods=['POST'])
-def import_task(id_):
-    """把地址列表的一条完整播放地址导入 IP扫描的扫描任务。"""
-    row = next((r for r in get_all_ips() if r['id'] == id_), None)
-    if not row:
-        return jsonify({'ok': False, 'msg': '地址不存在'}), 404
+def _import_row_to_task(row):
     play_url = row['play_url']
     if row.get('type') == '酒店' and not row.get('channel'):
         channels = get_hotel_channels(row['ip'], row['port'], valid_only=True)
@@ -525,8 +520,50 @@ def import_task(id_):
             play_url = channels[0]['play_url']
     name = ' '.join(x for x in [row.get('geo') or row.get('region') or '',
                                  row.get('isp') or ''] if x).strip()
-    ok, msg = ipscan_panel.import_task_from_play_url(play_url, name)
+    return ipscan_panel.import_task_from_play_url(play_url, name)
+
+
+@app.route('/import_task/<int:id_>', methods=['POST'])
+def import_task(id_):
+    """把地址列表的一条完整播放地址导入 IP扫描的扫描任务。"""
+    row = next((r for r in get_all_ips() if r['id'] == id_), None)
+    if not row:
+        return jsonify({'ok': False, 'msg': '地址不存在'}), 404
+    ok, msg = _import_row_to_task(row)
     return jsonify({'ok': ok, 'msg': msg})
+
+
+@app.route('/import_tasks', methods=['POST'])
+def import_tasks():
+    """批量把勾选的播放地址导入 IP扫描的扫描任务，重复的自动跳过。"""
+    data = request.get_json(silent=True) or {}
+    ids = data.get('ids') or []
+    if not isinstance(ids, list) or not ids:
+        return jsonify({'ok': False, 'msg': '请先勾选要导入的地址'}), 400
+    rows = {r['id']: r for r in get_all_ips()}
+    imported, skipped, failed = 0, 0, 0
+    details = []
+    for id_ in ids[:200]:
+        row = rows.get(id_)
+        if not row:
+            failed += 1
+            continue
+        ok, msg = _import_row_to_task(row)
+        if ok:
+            imported += 1
+        elif '已在扫描任务中' in msg:
+            skipped += 1
+        else:
+            failed += 1
+        details.append(msg)
+    msg = f'批量导入完成：新增 {imported} 个任务'
+    if skipped:
+        msg += f'，跳过已存在 {skipped} 个'
+    if failed:
+        msg += f'，失败 {failed} 个'
+    return jsonify({'ok': imported > 0 or skipped > 0, 'msg': msg,
+                    'imported': imported, 'skipped': skipped, 'failed': failed,
+                    'details': details})
 
 
 @app.route('/delete/<int:id_>', methods=['POST'])
