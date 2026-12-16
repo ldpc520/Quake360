@@ -403,7 +403,8 @@ NAV_CSS = r'''
   background:#fff;color:#20a53a;cursor:pointer;transition:.15s}
 .topnav .nav-logout:hover{background:#1a8a30;color:#fff;border-color:#1a8a30}
 .subnav{display:flex;align-items:center;gap:4px;padding:8px 18px;background:#fff;
-  border-bottom:1px solid #e3e8e3;flex-wrap:wrap}
+  border-bottom:1px solid #e3e8e3;flex-wrap:wrap;position:sticky;top:52px;z-index:90;
+  box-shadow:0 2px 8px rgba(0,0,0,.06)}
 .subnav .nav-link{color:#666;text-decoration:none;font-size:13px;padding:5px 12px;border-radius:6px}
 .subnav .nav-link:hover{color:#20a53a}
 .subnav .nav-link.active{color:#20a53a;font-weight:600;background:#eef7ef}
