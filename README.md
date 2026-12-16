@@ -1,8 +1,8 @@
-# IPTV 组播地址自动采集与监控系统
+# Quake360 — IPTV 组播地址自动采集与监控系统
 
 当前版本：**v1.1.1**（版本号在 `VERSION` 文件，发版时递增）
 
-基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面。打包为 Docker 镜像，可一键部署于云服务器或局域网。
+基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
 ## 功能
 
@@ -30,7 +30,9 @@ quake_scraper.py    Quake 360 API 封装与酒店频道接口解析
 token_auth.py       服务器级 Token 激活闸门（详见下文「首次启动」）
 scheduler_setup.py  APScheduler 调度
 templates/ static/  前端页面与静态资源
-Dockerfile          Docker 构建
+Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
+entrypoint.sh       容器入口：修正 data 卷权限后降权启动
+VERSION             版本号（当前 v1.1.1，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -41,11 +43,11 @@ docker-compose.yml  一键运行
 services:
   iptv-monitor:
     image: ken01982/quake360:latest
-    container_name: iptv-q360
+    container_name: quake360
     ports:
       - "6605:6605"
     volumes:
-      - /vol1/1000/docker/auto-scan/data:/app/data
+      - /vol1/1000/docker/quake360:/app/data
     restart: unless-stopped
 
 # 浏览器访问 http://<服务器IP>:6605
@@ -71,8 +73,8 @@ services:
 ## 方式二：手动构建 / 运行
 
 ```bash
-docker build -t iptv-monitor .
-docker run -d -p 6605:6605 -v "$PWD/data:/app/data" --name iptv-monitor iptv-monitor
+docker build -t quake360 .
+docker run -d -p 6605:6605 -v "$PWD/data:/app/data" --name quake360 quake360
 ```
 
 Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依赖后启动）。
@@ -81,8 +83,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 
 1. 把本仓库推送到 GitHub（`git push` 到 `main` 分支或打 `vX.Y.Z` 标签）。
 2. 工作流 `.github/workflows/docker-image.yml` 会自动构建镜像并**同时推送**到两个 registry：
-   - **GitHub Container Registry**：`ghcr.io/<你的用户名>/<仓库名>`
-   - **Docker Hub**：`docker.io/<你的DockerHub用户名>/<仓库名>`
+   - **GitHub Container Registry**：`ghcr.io/ldpc520/quake360`
+   - **Docker Hub**：`docker.io/ken01982/quake360`
 3. 首次使用需配置：
    - 仓库 **Settings → Actions → General → Workflow permissions** 勾选 `Read and write permissions`（用于推送 GHCR）。
    - 仓库 **Settings → Secrets and variables → Actions → Repository secrets** 新增两个密钥：
@@ -91,12 +93,12 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 4. 拉取运行（任选其一）：
    ```bash
    # 从 GHCR
-   docker pull ghcr.io/<用户名>/<仓库名>:main
-   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" ghcr.io/<用户名>/<仓库名>:main
+   docker pull ghcr.io/ldpc520/quake360:latest
+   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" ghcr.io/ldpc520/quake360:latest
 
    # 从 Docker Hub
-   docker pull <DockerHub用户名>/<仓库名>:latest
-   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" <DockerHub用户名>/<仓库名>:latest
+   docker pull ken01982/quake360:latest
+   docker run -d -p 6605:6605 -v "$PWD/data:/app/data" ken01982/quake360:latest
    ```
 
 ## 配置说明（config.ini）
@@ -138,3 +140,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 播放依赖本地 PotPlayer（`potplayer://` 协议）。
 - 数据库由程序首次运行时自动创建（`init_db`），无需预置。
 - 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；也可在 Web 界面手动触发。
+
+## 更新日志
+
+- **v1.1.1**：界面换宝塔风格主题（宝塔绿顶栏、浅色背景、白底绿边按钮），品牌名改为 Quake360。
+- **v1.1.0**：版本号起点（`VERSION` 文件 + 页面页脚显示）；全面安全与功能修复——密码/API Key 移出镜像、配置迁入 `data/` 卷、初始密码强制改密 + 登录限流、SSRF 私网拦截、空流不再判有效、采集次数恰好 N 次、任务全局互斥、配置保存不丢字段；部署零手动命令（入口自动修正 data 权限后降权运行）。
