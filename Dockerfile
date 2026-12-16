@@ -15,14 +15,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 复制源码（.dockerignore 已排除 config.ini/.secret_key/data 等敏感与运行时文件）
 COPY . .
 
-# 非 root 运行；data 为持久卷（配置/数据库/密钥/令牌/存档都在里面）
+# 应用以非 root 用户运行；入口脚本先以 root 修正 data 卷权限再降权，
+# 宿主机目录属主是什么都不用管，部署零手动命令。
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/data \
-    && chown -R appuser:appuser /app/data
-USER appuser
+    && chown -R appuser:appuser /app/data \
+    && chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
 
 # 暴露端口（app.py 已绑定 0.0.0.0:6605）
 EXPOSE 6605
 
-# 启动：init_db -> 调度器 -> Flask
-CMD ["python", "app.py"]

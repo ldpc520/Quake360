@@ -53,11 +53,7 @@ services:
 
 > **旧版升级注意**：新版配置改存 `data/config.ini`。从旧镜像升级前，请先把旧容器里的 `/app/config.ini` 拷到宿主机 `data/` 目录（`docker cp iptv-monitor:/app/config.ini ./data/config.ini`），否则会生成默认配置（初始密码 123456、API Key 为空）。
 
-容器以非 root 用户（uid 10001）运行，宿主机 `data` 目录需可被该用户写入：
-
-```bash
-mkdir -p data && sudo chown -R 10001:10001 data
-```
+容器启动时会自动修正 `data` 目录权限并降权运行，宿主机不用做任何手动操作。
 
 ## 首次启动与 Token 激活
 
