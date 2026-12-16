@@ -55,82 +55,277 @@ def _is_playlist_url(play_url, ctype):
     Content-Type 含 mpegurl/m3u8，或 URL 以 .m3u8 结尾。"""
     if 'mpegurl' in ctype or 'm3u8' in ctype:
         return True
-    if play_url.lower().endswith('.m3u8'):
+    # 带查询串的 .m3u8?key=... 也算
+    path = play_url.lower().split('?', 1)[0]
+    return path.endswith('.m3u8')
+
+
+def _ts_sync_ratio(sample):
+    """样本中 TS 同步字节 0x47 按 188 字节包对齐的最佳比例。
+
+    在 0..187 每个偏移上统计 sample[offset::188] 中 0x47 的占比，取最大值。
+    真 TS 流该比例接近 1；样本太短（不足 4 个包）返回 None 不判定。
+    """
+    if not sample or len(sample) < 188 * 4:
+        return None
+    best = 0.0
+    for offset in range(188):
+        positions = range(offset, len(sample), 188)
+        total = (len(sample) - 1 - offset) // 188 + 1
+        if total < 4:
+            continue
+        hits = sum(1 for i in positions if sample[i] == 0x47)
+        ratio = hits / total
+        if ratio > best:
+            best = ratio
+            if best >= 0.99:
+                break
+    return best
+
+
+def _looks_like_text(sample):
+    """样本是否像文本/HTML/JSON 错误页（可打印字符占比高）。"""
+    if not sample:
+        return False
+    head = sample[:4096]
+    stripped = head.lstrip()[:64].lower()
+    if stripped.startswith((b'<!doctype', b'<html', b'<?xml', b'{', b'[')):
+        return True
+    printable = sum(1 for b in head if b in (9, 10, 13) or 32 <= b < 127)
+    return printable / len(head) > 0.92
+
+
+def _content_is_fake(sample, ctype, kbps, slow_kbps):
+    """保守判定假流（错误页/垃圾数据），返回 True 才判 broken。
+
+    - FLV 头、TS 对齐比例 >=0.8：真流，放行；
+    - 像文本/HTML（或 Content-Type 为 text/html、json、xml 且内容像文本）
+      且 TS 对齐差：错误页，判坏；
+    - 完全无 TS 对齐（比例 <0.1）且码率低于卡顿阈值（异常）：垃圾数据，判坏；
+    - 其余未知二进制（fMP4/其它封装）即使无 TS 对齐、只要码率正常就放行，
+      避免误杀非 TS 格式的源。
+    """
+    if not sample:
+        return True
+    if sample[:3] == b'FLV':
+        return False
+    ratio = _ts_sync_ratio(sample)
+    if ratio is not None and ratio >= 0.8:
+        return False
+    texty = _looks_like_text(sample)
+    ctype_texty = any(t in ctype for t in ('text/html', 'application/json',
+                                           'text/plain', 'xml'))
+    if texty and (ratio is None or ratio < 0.5):
+        return True
+    if ctype_texty and texty:
+        return True
+    if ratio is not None and ratio < 0.1 and kbps is not None and kbps < slow_kbps:
         return True
     return False
 
 
-async def measure_one(session, play_url, timeout, window, slow_kbps, cap_bytes=8 * 1024 * 1024):
-    """持续拉流 window 秒，测首包延迟与持续吞吐，判定 有效/断流/卡顿。
-    对 m3u8 播放列表类地址（酒店频道常见）只做有效性确认，不按文件大小算吞吐——
-    播放列表本身只有几百字节，按吞吐会把它误判成「卡顿」。
-    返回 {'status': 'valid'|'broken'|'slow', 'speed_ms': float|None, 'kbps': float|None}
+async def _measure_stream(session, url, timeout, window, slow_kbps,
+                          stall_seconds=3, cap_bytes=8 * 1024 * 1024,
+                          finite=False):
+    """拉一条连续流（或有限分片）测首包/吞吐/停顿，返回结果字典。
 
-    注意：测速窗口（window 秒）必须长于 HTTP 总超时，否则超时会在窗口到达前中断拉流，
-    导致配置的 measure_seconds 不生效。这里强制 req_timeout = max(timeout, window + 5)。
+    - 首包等待单独计时，不计入停顿；首包超过 timeout 判 broken。
+    - 相邻数据块间隔 > stall_seconds：之后恢复数据判 slow，
+      到窗口结束/流结束仍无数据判 broken。
+    - finite=True（m3u8 分片）：流正常结束即下载完成，码率按实际时长算；
+      连续流提前结束按目标窗口算码率（短流不冒充高速）。
     """
-    # 测速总超时必须覆盖整个 window 窗口，避免 aiohttp 在窗口到达前就切断连接
-    req_timeout = max(timeout, (window or 0) + 5)
+    req_timeout = max(timeout, (window or 0) + timeout + 5)
     start = time.monotonic()
     first_byte_ms = None
+    last_chunk_at = None
+    max_gap = 0.0
+    got = 0
+    sample = bytearray()
+    ended = False          # 服务端正常关闭流
+    hit_cap = False
     try:
-        async with safe_aiohttp_get(session, play_url, req_timeout) as resp:
+        async with safe_aiohttp_get(session, url, req_timeout) as resp:
             if resp is None or resp.status != 200:
-                return {'status': 'broken', 'speed_ms': None, 'kbps': None}
+                return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                        'max_gap': None}
             ctype = (resp.headers.get('Content-Type') or '').lower()
-            if _is_playlist_url(play_url, ctype):
-                # 播放列表：只确认是有效 m3u8，不评估持续码率
-                data = await resp.content.read(64 * 1024)
-                if b'#EXTM3U' in data:
-                    if first_byte_ms is None:
-                        first_byte_ms = (time.monotonic() - start) * 1000
-                    return {'status': 'valid', 'speed_ms': round(first_byte_ms, 1), 'kbps': None}
-                return {'status': 'broken', 'speed_ms': None, 'kbps': None}
-            # 连续流（如组播 udpxy）：测首包延迟 + 持续吞吐
-            got = 0
-            async for chunk in resp.content.iter_chunked(65536):
+            iterator = resp.content.iter_any().__aiter__()
+            while True:
+                now = time.monotonic()
                 if first_byte_ms is None:
-                    first_byte_ms = (time.monotonic() - start) * 1000
-                got += len(chunk)
-                elapsed = time.monotonic() - start
-                if elapsed >= window or got >= cap_bytes:
+                    wait = timeout - (now - start)
+                else:
+                    wait = (start + window) - now if window else timeout
+                if wait <= 0:
                     break
-            elapsed = time.monotonic() - start
-            if got == 0:
-                return {'status': 'broken', 'speed_ms': None, 'kbps': None}
-            # 流提前结束（未达测量窗口且未触顶）时按目标窗口算码率，
-            # 避免短流分母变小把慢源误判为有效；触顶说明吞吐已足够，按实际时长算。
-            denom = elapsed if got >= cap_bytes else max(elapsed, window or elapsed)
-            kbps = got * 8 / denom / 1000.0
-            status = 'slow' if kbps < slow_kbps else 'valid'
-            return {
-                'status': status,
-                'speed_ms': round(first_byte_ms, 1) if first_byte_ms is not None else None,
-                'kbps': round(kbps, 1),
-            }
+                try:
+                    chunk = await asyncio.wait_for(iterator.__anext__(), wait)
+                except StopAsyncIteration:
+                    ended = True
+                    break
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    continue
+                now = time.monotonic()
+                if first_byte_ms is None:
+                    first_byte_ms = (now - start) * 1000
+                else:
+                    max_gap = max(max_gap, now - last_chunk_at)
+                last_chunk_at = now
+                got += len(chunk)
+                if len(sample) < 65536:
+                    sample += chunk[:65536 - len(sample)]
+                if got >= cap_bytes:
+                    hit_cap = True
+                    break
+                if window and now - start >= window:
+                    break
     except Exception:
-        return {'status': 'broken', 'speed_ms': None, 'kbps': None}
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                'max_gap': round(max_gap, 2) if last_chunk_at else None}
+    elapsed = time.monotonic() - start
+    if got == 0 or first_byte_ms is None:
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                'max_gap': None}
+    # 尾部停顿：最后一块之后到检测结束仍无数据
+    tail_gap = elapsed - (last_chunk_at - start)
+    stalled_then_dead = False
+    if not hit_cap and tail_gap > stall_seconds:
+        # 窗口内长时间无数据且未恢复（流已结束或窗口耗尽）→ 断流
+        # 但有限分片正常下载完成（ended 且已拿到完整分片）不算停顿
+        if not (finite and ended):
+            max_gap = max(max_gap, tail_gap)
+            stalled_then_dead = True
+    if hit_cap or (finite and ended):
+        denom = elapsed
+    else:
+        denom = max(elapsed, window or elapsed)
+    kbps = got * 8 / denom / 1000.0 if denom > 0 else 0.0
+    result = {
+        'status': 'valid',
+        'speed_ms': round(first_byte_ms, 1),
+        'kbps': round(kbps, 1),
+        'max_gap': round(max_gap, 2),
+    }
+    if _content_is_fake(bytes(sample), ctype, kbps, slow_kbps):
+        result['status'] = 'broken'
+    elif stalled_then_dead:
+        result['status'] = 'broken'
+    elif max_gap > stall_seconds:
+        result['status'] = 'slow'
+    elif kbps < slow_kbps:
+        result['status'] = 'slow'
+    return result
 
 
-async def measure_batch(play_urls, timeout=8, window=5, slow_kbps=800, concurrency=50):
-    """并发持续拉流测速，返回与输入等长的检测结果字典列表。
-    concurrency 控制同时拉流的连接数，越大整体越快（受 udpxy/带宽限制）。"""
+def _first_segment_url(playlist_text, base_url):
+    """从 m3u8 文本取第一个分片/子列表 URI，相对路径按 base_url 拼接。"""
+    from urllib.parse import urljoin
+    for line in playlist_text.splitlines():
+        line = line.strip()
+        if line and not line.startswith('#'):
+            return urljoin(base_url, line)
+    return None
+
+
+async def _measure_playlist(session, play_url, timeout, window, slow_kbps,
+                            stall_seconds, depth=0):
+    """m3u8：解析播放列表 → 拉第一个分片实测（子列表最多再跟一层）。"""
+    start = time.monotonic()
+    try:
+        async with safe_aiohttp_get(session, play_url, timeout) as resp:
+            if resp is None or resp.status != 200:
+                return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                        'max_gap': None}
+            data = await resp.content.read(256 * 1024)
+            final_url = str(resp.url)
+    except Exception:
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                'max_gap': None}
+    if b'#EXTM3U' not in data:
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                'max_gap': None}
+    seg_url = _first_segment_url(data.decode('utf-8', 'ignore'), final_url)
+    if not seg_url:
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                'max_gap': None}
+    if depth < 1 and _is_playlist_url(seg_url, ''):
+        return await _measure_playlist(session, seg_url, timeout, window,
+                                       slow_kbps, stall_seconds, depth + 1)
+    # 分片走同一套 netguard 安全校验（safe_aiohttp_get 内逐跳校验）
+    result = await _measure_stream(
+        session, seg_url, timeout, window, slow_kbps,
+        stall_seconds=stall_seconds, finite=True)
+    return result
+
+
+async def measure_one(session, play_url, timeout, window, slow_kbps,
+                      stall_seconds=3, cap_bytes=8 * 1024 * 1024):
+    """持续拉流 window 秒判定 有效/断流/卡顿（单次尝试，不含复测）。
+
+    判定综合：首包超时、平均码率 < slow_kbps、相邻数据块停顿
+    > stall_seconds、TS/内容假流校验；m3u8 则拉第一个分片实测。
+    返回 {'status','speed_ms','kbps','max_gap'}。
+    """
+    # 按 URL 后缀分流：.m3u8 走播放列表+分片实测，其余按连续流测。
+    # 无后缀却返回播放列表的极少见，会被内容校验判为假流（保守取舍）。
+    if _is_playlist_url(play_url, ''):
+        return await _measure_playlist(session, play_url, timeout, window,
+                                       slow_kbps, stall_seconds)
+    result = await _measure_stream(session, play_url, timeout, window,
+                                   slow_kbps, stall_seconds=stall_seconds,
+                                   cap_bytes=cap_bytes)
+    return result
+
+
+_RANK = {'broken': 0, 'slow': 1, 'valid': 2}
+
+
+async def measure_batch(play_urls, timeout=8, window=5, slow_kbps=800,
+                        concurrency=20, stall_seconds=3,
+                        retry_bad=True, retry_delay=2.0):
+    """并发持续拉流测速，返回与输入等长的结果列表。
+
+    并发默认 20（原 50 易互相抢带宽把好源测成卡顿）。
+    判 broken/slow 的间隔 retry_delay 秒复测一次，取较好结果：
+    复测转好按好算，两次都坏才定性坏，减少网络抖动误删。
+    """
     connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
-        tasks = [
-            measure_one(session, url, timeout, window, slow_kbps)
+        results = await asyncio.gather(*[
+            measure_one(session, url, timeout, window, slow_kbps,
+                        stall_seconds=stall_seconds)
             for url in play_urls
-        ]
-        return await asyncio.gather(*tasks)
+        ])
+        results = list(results)
+        if retry_bad:
+            bad_idx = [i for i, r in enumerate(results)
+                       if r['status'] != 'valid']
+            if bad_idx:
+                if retry_delay:
+                    await asyncio.sleep(retry_delay)
+                retries = await asyncio.gather(*[
+                    measure_one(session, play_urls[i], timeout, window,
+                                slow_kbps, stall_seconds=stall_seconds)
+                    for i in bad_idx
+                ])
+                for i, retry in zip(bad_idx, retries):
+                    if _RANK[retry['status']] >= _RANK[results[i]['status']]:
+                        results[i] = retry
+        return results
 
 
-def run_measure(play_urls, timeout=8, window=5, slow_kbps=800, concurrency=50):
-    """同步入口：在独立事件循环中运行持续拉流测速。"""
+def run_measure(play_urls, timeout=8, window=5, slow_kbps=800,
+                concurrency=20, stall_seconds=3):
+    """同步入口：在独立事件循环中运行批量测速。"""
     if not play_urls:
         return []
     return asyncio.run(
         measure_batch(play_urls, timeout=timeout, window=window,
-                      slow_kbps=slow_kbps, concurrency=concurrency)
+                      slow_kbps=slow_kbps, concurrency=concurrency,
+                      stall_seconds=stall_seconds)
     )
 
 

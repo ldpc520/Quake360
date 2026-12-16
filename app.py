@@ -355,6 +355,7 @@ def _config_context(cp=None):
         'validate_timeout': cp.get('general', 'validate_timeout', fallback='8'),
         'measure_seconds': cp.get('general', 'measure_seconds', fallback='30'),
         'slow_kbps': cp.get('general', 'slow_kbps', fallback='800'),
+        'stall_seconds': cp.get('general', 'stall_seconds', fallback='3'),
         **quake,
     }
     region_rows = [
@@ -395,6 +396,7 @@ def config():
             'validate_timeout': request.form.get('validate_timeout', ''),
             'measure_seconds': request.form.get('measure_seconds', ''),
             'slow_kbps': request.form.get('slow_kbps', ''),
+            'stall_seconds': request.form.get('stall_seconds', ''),
             'auto_scrape': request.form.get('auto_scrape', ''),
             'auto_pipeline': request.form.get('auto_pipeline', ''),
             'api_key': request.form.get('api_key', ''),

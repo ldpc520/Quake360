@@ -346,6 +346,7 @@ def _run_stream_check():
     timeout = cp.getint('general', 'validate_timeout', fallback=8)
     window = cp.getint('general', 'measure_seconds', fallback=5)
     slow_kbps = cp.getint('general', 'slow_kbps', fallback=800)
+    stall_seconds = cp.getfloat('general', 'stall_seconds', fallback=3)
     today = _today()
     ips = get_stream_check_ips()
     if not ips:
@@ -360,7 +361,8 @@ def _run_stream_check():
 
     urls = [item[1] for item in check_items]
     results = run_async(
-        measure_batch(urls, timeout=timeout, window=window, slow_kbps=slow_kbps)
+        measure_batch(urls, timeout=timeout, window=window, slow_kbps=slow_kbps,
+                      stall_seconds=stall_seconds)
     )
     valid_n = broken_n = slow_n = 0
     for (r, url, ch_id), m in zip(check_items, results):

@@ -120,6 +120,10 @@ measure_seconds = 30
 ; 参考：SD 约 1000-2000Kbps，HD 约 4000-8000Kbps；低于频道码率播放就会缓冲
 slow_kbps = 800
 
+; 停顿判定阈值（秒）：持续拉流中相邻数据块间隔超过此值判卡顿，
+; 之后再无数据判断流（首包等待不计入）
+stall_seconds = 3
+
 [quake]
 ; ===== Quake 360 网络空间测绘（官方 API，免费账户每月约 6000 次额度，每页最多 50 条）=====
 ; 在 https://quake.360.net 登录 → 右上角头像 → 个人中心 / API KEY 里生成，把值填到下面。
@@ -505,6 +509,9 @@ def save_structured_config(settings, region_rows):
     slow_kbps = _parse_int_setting(
         settings, 'slow_kbps', '卡顿判定码率阈值', 100, 20000,
     )
+    stall_seconds = _parse_int_setting(
+        settings, 'stall_seconds', '停顿判定阈值', 1, 30,
+    ) if str(settings.get('stall_seconds', '')).strip() else 3
     search_window_months = _parse_int_setting(
         settings, 'search_window_months', '搜索时间范围', 0, 120,
     )
@@ -598,6 +605,7 @@ def save_structured_config(settings, region_rows):
         'validate_timeout': str(validate_timeout),
         'measure_seconds': str(measure_seconds),
         'slow_kbps': str(slow_kbps),
+        'stall_seconds': str(stall_seconds),
     })
     cp['quake'].update({
         'api_key': api_key,

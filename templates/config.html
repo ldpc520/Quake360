@@ -86,6 +86,11 @@
           <input type="number" name="slow_kbps" value="{{ settings.slow_kbps }}" min="100" max="20000" required>
           <small>持续平均码率低于此值判为「卡顿」（SD≈1000-2000，HD≈4000-8000）。</small>
         </label>
+        <label class="field">
+          <span>停顿判定阈值（秒）</span>
+          <input type="number" name="stall_seconds" value="{{ settings.stall_seconds }}" min="1" max="30" required>
+          <small>拉流中相邻数据块间隔超过此值判「卡顿」，之后再无数据判「断流」；判坏会复测一次确认。</small>
+        </label>
       </div>
     </section>
 
