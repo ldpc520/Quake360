@@ -47,7 +47,7 @@ services:
     ports:
       - "6605:6605"
     volumes:
-      - /vol1/1000/docker/quake360:/app/data
+      - /vol1/1000/docker/quake360/data:/app/data
     restart: unless-stopped
 
 # 浏览器访问 http://<服务器IP>:6605
