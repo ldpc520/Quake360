@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.1.4**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.1.5**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -36,7 +36,7 @@ scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.1.4，页面页脚同步显示）
+VERSION             版本号（当前 v1.1.5，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -150,6 +150,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+
+- **v1.1.5**：智能地址解析框改白底、工具箱 TAB 悬停改浅绿；任务名自动去空格、代理地址分组名 URL 编码，解决播放器不识别带空格地址。
 
 - **v1.1.4**：修复节点面板绿色按钮文字看不清（改白字）；整套ID按省份+运营商自动匹配组播ID列表（如广东梅州电信→广东电信.txt），并把选中节点 ip:port 直接套进列表。
 

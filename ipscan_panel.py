@@ -204,14 +204,14 @@ def import_task_from_play_url(play_url, name=''):
     port = u.port or (443 if u.scheme == 'https' else 80)
     m = re.match(r'^/(?:udp|rtp)/(.+)$', u.path or '')
     if m:
-        fields = {'name': name or host, 'type': 'udp', 'port': str(port),
+        fields = {'name': re.sub(r'\s+', '', name) or host, 'type': 'udp', 'port': str(port),
                   'ip': host, 'multicast': unquote(m.group(1)), 'enabled': 'yes'}
         key = ('udp', host, str(port), fields['multicast'])
     else:
         path = u.path or '/'
         if u.query:
             path += '?' + u.query
-        fields = {'name': name or host, 'type': 'hls', 'port': str(port),
+        fields = {'name': re.sub(r'\s+', '', name) or host, 'type': 'hls', 'port': str(port),
                   'base_ip': host, 'path': path, 'enabled': 'yes'}
         key = ('hls', host, str(port), path)
     octets = host.split('.')
@@ -651,7 +651,7 @@ def tasks_page():
 
         # 新增 / 编辑单个任务
         if action == 'save_task':
-            name = request.form.get('name', '').strip()
+            name = re.sub(r'\s+', '', request.form.get('name', ''))  # 分组名进代理URL，去空格防播放器不识别
             ttype = request.form.get('type', '').strip().lower()
             port = request.form.get('port', '').strip()
             start_c = request.form.get('start_c', '').strip()
@@ -1109,7 +1109,7 @@ TASKS_HTML = r'''
         <input type="text" id="f_name" name="name" placeholder="如 广东广州电信" required>
       </label>
       <!-- 智能地址解析 -->
-      <div style="background:linear-gradient(135deg,#1e1b4b,#172554);border:1px solid var(--accent);border-radius:10px;padding:12px 14px;margin-bottom:14px">
+      <div style="background:#fff;border:1px solid rgba(32,165,58,.35);border-radius:10px;padding:12px 14px;margin-bottom:14px">
         <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
           <span style="font-size:14px">🪄 智能地址解析</span>
           <span style="font-size:11px;color:var(--dim);margin-left:auto">粘贴地址自动识别填入</span>
@@ -1795,7 +1795,7 @@ function copyUrlForGroup(group){
   var selObj = selFor(ct);
   if (!selObj[group]){ toast('请先选择 ['+group+'] 节点'); return; }
   var nodeId = (info && info.id) ? info.id : (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-  var url = 'http://' + host + '/' + ct + '/' + group + '/' + nodeId;
+  var url = 'http://' + host + '/' + ct + '/' + encodeURIComponent(group) + '/' + nodeId;
   cp(url);
   toast('['+group+'] 代理地址已复制');
 }
@@ -1821,7 +1821,7 @@ function renderBars(){
     hasAny = true;
     var info = infoObj[g] || {};
     var nodeId = info.id || (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-    var url = 'http://' + host + '/' + ct + '/' + g + '/' + nodeId;
+    var url = 'http://' + host + '/' + ct + '/' + encodeURIComponent(g) + '/' + nodeId;
     h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
     h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px">';
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
@@ -2484,8 +2484,8 @@ TOOLS_HTML = r'''
 <style>
 .tb-tab{padding:10px 22px;border:none;border-radius:10px;background:var(--card);color:var(--dim);
   font-size:13px;font-weight:600;cursor:pointer;transition:all .2s;border:1px solid var(--border)}
-.tb-tab:hover{background:#1a1a2e;color:var(--text);transform:translateY(-1px)}
-.tb-tab.active{background:linear-gradient(135deg,#20a53a,#1a8a30);color:#fff;border-color:transparent;
+.tb-tab:hover{background:rgba(32,165,58,.08);color:#1a8a30;border-color:#20a53a;transform:translateY(-1px)}
+.tb-tab.active{background:linear-gradient(135deg,#20a53a,#1a8a30);color:#fff !important;border-color:transparent;
   box-shadow:0 4px 15px rgba(32,165,58,.35)}
 
 .tb-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:16px;
