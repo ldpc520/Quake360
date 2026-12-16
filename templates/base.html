@@ -12,6 +12,7 @@
   <main class="container">
     {% block content %}{% endblock %}
   </main>
+  <footer style="text-align:center;color:#999;font-size:12px;padding:16px 0;">Quake360 v{{ app_version }}</footer>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
   {% block scripts %}{% endblock %}
 </body>

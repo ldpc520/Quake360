@@ -1,5 +1,7 @@
 # IPTV 组播地址自动采集与监控系统
 
+当前版本：**v1.1.0**（版本号在 `VERSION` 文件，发版时递增）
+
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面。打包为 Docker 镜像，可一键部署于云服务器或局域网。
 
 ## 功能

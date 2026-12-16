@@ -35,6 +35,18 @@ import scheduler_setup
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
 
+# 版本号真源：VERSION 文件（发版时改它，页面页脚与启动日志同步显示）
+try:
+    with open(os.path.join(BASE, "VERSION"), encoding="utf-8") as _f:
+        APP_VERSION = _f.read().strip() or "dev"
+except OSError:
+    APP_VERSION = "dev"
+
+
+@app.context_processor
+def _inject_version():
+    return {"app_version": APP_VERSION}
+
 
 def _load_secret_key():
     """会话签名密钥：优先环境变量 FLASK_SECRET_KEY；否则读写 data/.secret_key
