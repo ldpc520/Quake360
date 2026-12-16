@@ -408,6 +408,13 @@ NAV_CSS = r'''
 .subnav .nav-link{color:#666;text-decoration:none;font-size:13px;padding:5px 12px;border-radius:6px}
 .subnav .nav-link:hover{color:#20a53a}
 .subnav .nav-link.active{color:#20a53a;font-weight:600;background:#eef7ef}
+.gbtn{font-size:13px;padding:8px 20px;border-radius:6px;border:1px solid #20a53a;background:#fff;
+  color:#20a53a;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;
+  transition:.15s;font-weight:500;line-height:1.4}
+.gbtn:hover{background:#20a53a;color:#fff}
+.gbtn.clear{border-color:#e74c3c;color:#e74c3c}
+.gbtn.clear:hover{background:#e74c3c;color:#fff}
+
 @media(max-width:560px){.topnav{padding:8px 12px;gap:6px}.topnav .brand{width:100%}}
 .btn,.btn-primary{background:#fff!important;color:#20a53a!important;border:1px solid #20a53a!important;border-radius:6px!important}
 .btn:hover,.btn-primary:hover{background:#20a53a!important;color:#fff!important}
@@ -430,7 +437,9 @@ def nav_bar(active):
         return (NAV_CSS
                 + '<nav class="topnav"><span class="brand">Quake360</span>'
                 + '<span class="spacer"></span>'
-                + '<a class="nav-link" href="/admin.php">后台登录</a></nav>')
+                + '<span class="spacer"></span>'
+                + '<a href="/admin.php" style="font-size:13px;padding:7px 18px;border-radius:6px;'
+                + 'border:1px solid #fff;background:#fff;color:#20a53a;text-decoration:none;font-weight:600">后台登录</a></nav>')
     main_items = [('/admin', '地址列表'), ('/history', '历史'), ('/config', '配置'),
                   ('/logs', '日志'), ('/ipscan/', 'IP扫描')]
     sub_items = [('/ipscan/', '仪表盘'), ('/ipscan/panel', '节点面板'),
@@ -1877,10 +1886,10 @@ function renderBars(){
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
     h += '<div class="gname" style="font-weight:600;color:var(--accent2);white-space:nowrap;font-size:13px">'+g+'</div>';
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
-    h += '<div class="gbtns" style="display:flex;gap:6px;flex-shrink:0">';
-    h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">复制</button>';
-    if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">清除</button>';
-    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none">整套ID</a>';
+    h += '<div class="gbtns" style="display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap">';
+    h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
+    if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')">清除</button>';
+    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank">整套ID</a>';
     h += '</div></div>';
     h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
     h += '</div>';
