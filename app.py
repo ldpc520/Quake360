@@ -31,9 +31,17 @@ from tasks import (
 )
 from quake_scraper import get_user_info, _extract_quota_info, _clean_channel_name
 import scheduler_setup
+import ipscan_panel
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
+
+# IP扫描整合（v1.2.0）：面板挂 /ipscan，播放重定向 /udp、/hls 保持根路径
+app.register_blueprint(ipscan_panel.bp)
+app.register_blueprint(ipscan_panel.play_bp)
+# 播放接口公开（播放器无法带登录态），其余 ipscan 面板走统一登录/Token/CSRF
+_PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls')
+
 
 # 版本号真源：VERSION 文件（发版时改它，页面页脚与启动日志同步显示）
 try:
@@ -164,7 +172,7 @@ def _login_record_success(ip):
 @app.before_request
 def require_token():
     """服务器级 Token 认证闸门：未激活时，除 /activate 与静态资源外全部跳转激活页。"""
-    if request.endpoint in ('activate', 'static'):
+    if request.endpoint in ('activate', 'static') + _PLAY_ENDPOINTS:
         return
     if not token_auth.is_activated():
         return redirect(url_for('activate'))
@@ -172,7 +180,7 @@ def require_token():
 
 @app.before_request
 def require_login():
-    if request.endpoint in ('login', 'activate', 'static'):
+    if request.endpoint in ('login', 'activate', 'static') + _PLAY_ENDPOINTS:
         return
     # auth_epoch 与当前纪元不一致（Token 变化导致会话全局失效）时，视为未登录
     if not session.get('logged_in') or session.get('auth_epoch') != token_auth.current_epoch():
@@ -183,7 +191,7 @@ def require_login():
 def must_change_password():
     """仍是初始密码 123456 时，登录后只能进配置页改密（或登出），
     改成至少 8 位新密码前限制访问其它页面，避免默认口令长期裸奔。"""
-    if request.endpoint in ('login', 'activate', 'static', 'config', 'logout'):
+    if request.endpoint in ('login', 'activate', 'static', 'config', 'logout') + _PLAY_ENDPOINTS:
         return
     if session.get('logged_in') and is_default_password():
         return redirect(url_for('config', must_change='1'))
@@ -674,4 +682,6 @@ if __name__ == '__main__':
     init_db()
     token_auth.refresh_on_startup()
     scheduler_setup.setup_scheduler()
+    ipscan_panel.init_ipscan()
+    ipscan_panel.start_scanner()
     app.run(host=get_bind_host(), port=6605, debug=False)

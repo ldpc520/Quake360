@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.1.1**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.2.0**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -15,6 +15,7 @@
   - 调用 PotPlayer 播放（`potplayer://` 协议）
   - 一键导出 M3U / TXT
   - 清理断流 / 卡顿地址、在线编辑配置、历史存档与日志查看
+- **IP扫描（整合 ipscan）**：顶栏「IP扫描」TAB 切换到节点面板——扫描任务管理、节点选择/测速、扫描日志、工具箱（酒店频道查询等）、整套组播ID；播放重定向 `/udp/<分组>/<频道>`、`/hls/<分组>/<路径>` 与 Quake360 共用 6605 端口（原 ipscan 播放地址只需把端口 6603 改为 6605）。登录与 Token 激活共用一套，不用二次登录；扫描器后台线程随容器启动（`ENABLE_SCANNER=0` 可关）。
 
 ## 目录结构
 
@@ -29,10 +30,13 @@ validator.py        拉流验证与持续码率测量
 quake_scraper.py    Quake 360 API 封装与酒店频道接口解析
 token_auth.py       服务器级 Token 激活闸门（详见下文「首次启动」）
 scheduler_setup.py  APScheduler 调度
+ipscan_panel.py     IP扫描整合模块（面板蓝图 /ipscan + 播放重定向 /udp、/hls）
+scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
+组播ID/              组播ID种子文件（首次启动拷入 data/ipscan/组播ID/）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.1.1，页面页脚同步显示）
+VERSION             版本号（当前 v1.2.0，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -53,7 +57,7 @@ services:
 # 浏览器访问 http://<服务器IP>:6605
 ```
 
-数据持久化在 `./data`：`config.ini`（首次启动自动生成）、`iptv.db`、`.secret_key`、令牌状态与 `archive/` 存档，容器重建不丢。镜像内不含 `config.ini`/`.secret_key`（`.dockerignore` 已排除），密码哈希与 API Key 不会进公开镜像。
+数据持久化在 `./data`：`config.ini`（首次启动自动生成）、`iptv.db`、`.secret_key`、令牌状态与 `archive/` 存档；IP扫描数据隔离在 `data/ipscan/`（其 `config.ini`、节点文件、`scanner.log`、`组播ID/`），容器重建不丢。镜像内不含 `config.ini`/`.secret_key`（`.dockerignore` 已排除），密码哈希与 API Key 不会进公开镜像。
 
 > **旧版升级注意**：新版配置改存 `data/config.ini`。从旧镜像升级前，请先把旧容器里的 `/app/config.ini` 拷到宿主机 `data/` 目录（`docker cp iptv-monitor:/app/config.ini ./data/config.ini`），否则会生成默认配置（初始密码 123456、API Key 为空）。
 
@@ -134,14 +138,19 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - `data/config.ini` 含密码哈希与 `api_key` 等敏感信息，不要提交到版本库或打包进镜像（`.dockerignore` 已排除 `config.ini`/`.secret_key`）。
 - 采集/验证的出网请求只允许公网 http/https 地址，私网/回环/保留地址与重定向到内网都会被拦截。
 
+## IP扫描数据迁移（旧 ipscan 用户）
+
+把旧 ipscan 的数据拷进 `data/ipscan/` 即可接着用：旧 `config.ini`、`udp_ip_*.txt` / `hls_ip_*.txt`、`fail_count.ini`、`history_ip.txt`、`scanner.log` 直接放 `data/ipscan/`；旧 `data/` 里的已选节点文件（`udp_*.txt`、`hls_*.json` 等）也放 `data/ipscan/`；旧 `组播ID/` 文件夹放 `data/ipscan/组播ID/`。不迁移则首次启动自动生成默认扫描任务并播种自带组播ID。播放地址端口由 6603 改为 6605，路径不变。
+
 ## 注意
 
 - 服务端口为 **6605**，反向代理 / 防火墙需放行。
 - 播放依赖本地 PotPlayer（`potplayer://` 协议）。
 - 数据库由程序首次运行时自动创建（`init_db`），无需预置。
-- 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；也可在 Web 界面手动触发。
+- 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
 
+- **v1.2.0**：整合 ipscan 项目——顶栏新增「IP扫描」TAB（节点面板/扫描任务/扫描日志/工具箱/系统配置），与 Quake360 共用登录、Token 激活与 6605 端口；播放重定向 `/udp`、`/hls` 路径不变（端口 6603→6605）；IP扫描数据隔离在 `data/ipscan/`，旧数据拷入即可迁移；界面统一宝塔风格。
 - **v1.1.1**：界面换宝塔风格主题（宝塔绿顶栏、浅色背景、白底绿边按钮），品牌名改为 Quake360。
 - **v1.1.0**：版本号起点（`VERSION` 文件 + 页面页脚显示）；全面安全与功能修复——密码/API Key 移出镜像、配置迁入 `data/` 卷、初始密码强制改密 + 登录限流、SSRF 私网拦截、空流不再判有效、采集次数恰好 N 次、任务全局互斥、配置保存不丢字段；部署零手动命令（入口自动修正 data 权限后降权运行）。

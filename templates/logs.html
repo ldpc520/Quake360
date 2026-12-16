@@ -7,6 +7,7 @@
   <a href="{{ url_for('history') }}">历史</a>
   <a href="{{ url_for('config') }}">配置</a>
   <a href="{{ url_for('logs') }}" class="active">日志</a>
+  <a href="/ipscan/">IP扫描</a>
   <span class="spacer"></span>
   <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
 </nav>

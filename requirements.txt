@@ -3,3 +3,4 @@ aiohttp==3.14.5
 requests==2.31.0
 apscheduler==3.11.3
 setuptools==68.1.2
+PySocks==1.7.1

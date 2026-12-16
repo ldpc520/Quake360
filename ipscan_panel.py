@@ -1,0 +1,2918 @@
+"""IP扫描（原 ipscan 项目）整合模块：节点面板 / 扫描任务 / 工具箱 / 播放重定向。
+
+整合方式（v1.2.0）：
+- 面板路由挂 Blueprint 前缀 /ipscan，播放重定向 /udp、/hls 保持根路径不变；
+- 登录与 Token 激活共用 Quake360 主应用（本模块不再有自己的登录/令牌逻辑）；
+- 数据隔离在 data/ipscan/（config.ini、节点文件、scanner.log、组播ID/），
+  旧 ipscan 的 data 内容拷入该目录即可迁移；
+- CSRF 走主应用校验：页面响应注入 fetch 包装 + 表单隐藏字段（见 _inject_csrf）。
+"""
+from flask import Blueprint, Response, request, render_template_string, jsonify, redirect, session
+from markupsafe import escape as _html_escape
+import shutil
+import os
+import secrets
+import re
+import json
+import configparser
+import socket
+import time
+import hashlib
+import urllib.request
+import asyncio
+import threading
+import logging
+from logging.handlers import RotatingFileHandler
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+import ssl
+import urllib.error
+# ── 工具箱(酒店频道查询 IPTV)依赖的可选库 ──
+http_requests = None
+HAS_REQUESTS = False
+try:
+    import requests as http_requests
+    HAS_REQUESTS = True
+except ImportError:
+    pass
+
+
+bp = Blueprint('ipscan', __name__, url_prefix='/ipscan')
+# 播放重定向蓝图：无前缀，/udp、/hls 保持根路径（播放器地址只改端口）
+play_bp = Blueprint('ipscan_play', __name__)
+
+# ═══════════════════════════════════════════════════════
+#  基础配置 — 所有路径自动基于运行目录
+# ═══════════════════════════════════════════════════════
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 数据隔离目录：与 Quake360 的 data/config.ini、iptv.db 互不干扰
+DATA_DIR = os.path.join(BASE_DIR, 'data', 'ipscan')
+CONFIG_FILE = os.path.join(DATA_DIR, 'config.ini')
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# 扫描器集成配置
+ENABLE_SCANNER = os.environ.get('ENABLE_SCANNER', '1') == '1'
+SCAN_INTERVAL = int(os.environ.get('SCAN_INTERVAL', 15 * 60))  # 秒，可通过系统配置页修改
+
+# 日志配置
+SCANNER_LOG_FILE = os.path.join(DATA_DIR, 'scanner.log')
+LOG_MAX_BYTES = 2 * 1024 * 1024  # 2MB
+
+# 组播 ID 目录
+M3U_DIR = os.path.join(DATA_DIR, '组播ID')
+# 仓库自带组播ID种子目录（首次启动拷入 M3U_DIR）
+SEED_M3U_DIR = os.path.join(BASE_DIR, '组播ID')
+
+
+def _read_cfg():
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(CONFIG_FILE, encoding='utf-8')
+    return cfg
+
+
+# 配置写锁：与 scanner.py 共用其 WRITE_LOCK（懒导入），避免并发写坏 config.ini
+_local_config_lock = threading.Lock()
+
+# 统一日志器：与 scanner.py 共用 'scanner' logger，落盘 data/ipscan/scanner.log
+logger = logging.getLogger("scanner")
+if not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
+    try:
+        _fh = RotatingFileHandler(SCANNER_LOG_FILE, maxBytes=LOG_MAX_BYTES,
+                                  backupCount=1, encoding='utf-8')
+        _fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        logger.addHandler(_fh)
+    except OSError:
+        pass  # 日志文件不可写时不阻断主应用启动
+    logger.setLevel(logging.INFO)
+
+
+# ── 解析 config.ini ──
+def parse_config(path):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(path, encoding='utf-8')
+    sections = []
+    for sec in cfg.sections():
+        info = dict(cfg.items(sec))
+        info['_section'] = sec
+        sections.append(info)
+    return sections
+
+# ── 读写扫描任务（config.ini 中的 [TaskN] 段）──
+def load_tasks():
+    """返回有序列表 [(index_int, {fields}), ...]，按 Task 编号排序。
+    fields 的键为小写（configparser 默认），值为原文。"""
+    cfg = _read_cfg()
+    tasks = []
+    for sec in cfg.sections():
+        if not sec.startswith('Task'):
+            continue
+        try:
+            idx = int(sec[4:])
+        except ValueError:
+            continue
+        fields = dict(cfg.items(sec))
+        tasks.append((idx, fields))
+    tasks.sort(key=lambda x: x[0])
+    return tasks
+
+
+def save_tasks_to_config(task_list):
+    """用 task_list=[(index, fields), ...] 重建 config.ini 的 Task 段。
+    保留 [Settings] 及其它未知段落，顺序为 Task→其它→Settings。
+    与 scanner.py 共用同一把写锁，避免并发写坏配置文件。"""
+    # 与 scanner.py 共用 WRITE_LOCK（懒导入），失败则降级为本地锁
+    try:
+        import scanner
+        lock = scanner.WRITE_LOCK
+    except Exception:
+        lock = _local_config_lock
+    with lock:
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read(CONFIG_FILE, encoding='utf-8')
+        settings_items = dict(cfg.items('Settings')) if cfg.has_section('Settings') else {}
+        other_sections = {}
+        for sec in cfg.sections():
+            if sec.startswith('Task') or sec == 'Settings':
+                continue
+            other_sections[sec] = dict(cfg.items(sec))
+        for sec in list(cfg.sections()):
+            cfg.remove_section(sec)
+        # 写入 Task 段（保持传入顺序）
+        for index, fields in task_list:
+            sec = f'Task{index}'
+            cfg.add_section(sec)
+            for k, v in fields.items():
+                if k and v is not None:
+                    cfg.set(sec, k, str(v))
+        # 其它段落
+        for sec, items in other_sections.items():
+            cfg.add_section(sec)
+            for k, v in items.items():
+                cfg.set(sec, k, v)
+        # Settings 放最后
+        if settings_items:
+            cfg.add_section('Settings')
+            for k, v in settings_items.items():
+                cfg.set('Settings', k, v)
+        # 无 [Settings] 时不补建（登录已共用 Quake360，本模块不再存密码）
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            cfg.write(f)
+
+
+def validate_task(name, ttype, fields):
+    """校验单个任务表单，返回错误字符串或 None"""
+    if not name:
+        return '任务名称不能为空'
+    if ttype not in ('udp', 'hls'):
+        return '任务类型无效'
+    try:
+        int(fields['port'])
+    except (ValueError, KeyError):
+        return '端口必须为整数'
+    try:
+        sc = int(fields['start_c']); ec = int(fields['end_c'])
+        if ec < sc:
+            return '结束 C 段不能小于起始 C 段'
+    except (ValueError, KeyError):
+        return 'C 段必须为整数'
+    if ttype == 'udp':
+        if not fields.get('ip'):
+            return 'UDP 服务器 IP 不能为空'
+        if not fields.get('multicast'):
+            return '组播地址不能为空'
+    else:
+        if not fields.get('base_ip'):
+            return 'HLS 服务器 IP 不能为空'
+        if not fields.get('path'):
+            return 'HLS 路径不能为空'
+    return None
+
+
+# ── 收集所有节点 ──
+def collect_nodes():
+    udp_nodes = []
+    hls_nodes = []
+    for info in parse_config(CONFIG_FILE):
+        t = info.get('type', '').lower()
+        name = info.get('name', info['_section'])
+        tid = re.sub(r'^Task', '', info['_section'])
+        if t == 'udp':
+            f = os.path.join(DATA_DIR, f'udp_ip_{tid}.txt')
+            if os.path.exists(f):
+                c = open(f, encoding='utf-8').read().strip()
+                if c:
+                    parts = c.split(':', 1)
+                    udp_nodes.append({
+                        'name': name, 'ip_port': c,
+                        'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
+                        'multicast': info.get('multicast', ''),
+                    })
+        elif t == 'hls':
+            f = os.path.join(DATA_DIR, f'hls_ip_{tid}.txt')
+            if os.path.exists(f):
+                c = open(f, encoding='utf-8').read().strip()
+                if c:
+                    parts = c.split(':', 1)
+                    hls_nodes.append({
+                        'name': name, 'ip_port': c,
+                        'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
+                        'path': info.get('path', '').lstrip('/'),
+                    })
+    return udp_nodes, hls_nodes
+
+def get_groups(nodes):
+    """将节点按 name 分组，返回分组列表（保持 config.ini 出现顺序）"""
+    groups = []
+    seen = set()
+    for n in nodes:
+        g = n['name']
+        if g not in seen:
+            seen.add(g)
+            groups.append(g)
+    return groups
+
+def get_hls_groups(hls_nodes):
+    """HLS: 按 path 去重后编号，相同 path 的归到同一组（酒店1、酒店2...）"""
+    path_order = []
+    seen = set()
+    for n in hls_nodes:
+        p = n['path']
+        if p not in seen:
+            seen.add(p)
+            path_order.append(p)
+    groups = []
+    for i, p in enumerate(path_order):
+        gname = f'酒店{i+1}'
+        groups.append(gname)
+    return groups, path_order
+
+# ── TCP 测速：连接指定 IP:Port 并返回延迟(ms) ──
+def tcp_ping(ip, port, timeout=3):
+    """TCP 端口连通性测试，返回延迟(ms)，超时/失败返回 -1"""
+    port = int(port) if port else 80
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        start = time.time()
+        sock.connect((ip, port))
+        elapsed = (time.time() - start) * 1000
+        sock.close()
+        return round(elapsed, 1)
+    except Exception:
+        return -1
+
+# ── 选中节点持久化 ──
+def _safe_filename(name):
+    """将分组名转为安全的文件名"""
+    return re.sub(r'[\\/:*?"<>|]', '_', name)
+
+def get_selected_group(t, group):
+    """读取某个分组选中的节点 ip:port"""
+    f = os.path.join(DATA_DIR, f'{t}_{_safe_filename(group)}.txt')
+    if not os.path.exists(f):
+        return None
+    s = open(f, encoding='utf-8').read().strip()
+    if s and re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', s):
+        return s
+    return None
+
+def get_selected_group_info(t, group):
+    """读取某个分组选中的节点详细信息"""
+    f = os.path.join(DATA_DIR, f'{t}_{_safe_filename(group)}_info.json')
+    if os.path.exists(f):
+        return json.load(open(f, encoding='utf-8'))
+    return None
+
+def get_all_selected(t):
+    """获取某类型下所有已选分组: {group: ip_port}"""
+    result = {}
+    if not os.path.exists(DATA_DIR):
+        return result
+    prefix = f'{t}_'
+    for fn in os.listdir(DATA_DIR):
+        if fn.startswith(prefix) and fn.endswith('.txt') and '_info' not in fn:
+            group_encoded = fn[len(prefix):-4]
+            f = os.path.join(DATA_DIR, fn)
+            s = open(f, encoding='utf-8').read().strip()
+            if s and re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', s):
+                # 还原分组名：查找匹配的原始 group
+                for info_fn in os.listdir(DATA_DIR):
+                    if info_fn.startswith(prefix + group_encoded) and info_fn.endswith('_info.json'):
+                        jf = os.path.join(DATA_DIR, info_fn)
+                        try:
+                            info = json.load(open(jf, encoding='utf-8'))
+                            result[info.get('group', group_encoded)] = s
+                        except Exception:
+                            result[group_encoded] = s
+                        break
+                else:
+                    result[group_encoded] = s
+    return result
+
+def get_all_selected_info(t):
+    """获取某类型下所有已选分组的详细信息: {group: info}"""
+    result = {}
+    if not os.path.exists(DATA_DIR):
+        return result
+    prefix = f'{t}_'
+    for fn in os.listdir(DATA_DIR):
+        if fn.startswith(prefix) and fn.endswith('_info.json'):
+            try:
+                info = json.load(open(os.path.join(DATA_DIR, fn), encoding='utf-8'))
+                group = info.get('group', '')
+                if group:
+                    result[group] = info
+            except Exception:
+                pass
+    return result
+
+
+# ═══════════════════════════════════════════════════════
+#  统一导航外壳
+# ═══════════════════════════════════════════════════════
+NAV_CSS = r'''
+<style>
+.topnav{position:sticky;top:0;z-index:100;display:flex;align-items:center;gap:4px;
+  min-height:52px;padding:0 18px;background:#20a53a;flex-wrap:wrap}
+.topnav .brand{font-weight:700;color:#fff;font-size:16px;margin-right:18px;white-space:nowrap}
+.topnav .nav-link{color:rgba(255,255,255,.85);text-decoration:none;font-size:14px;
+  display:inline-flex;align-items:center;padding:6px 12px;border-radius:6px;transition:.15s}
+.topnav .nav-link:hover{color:#fff;background:rgba(255,255,255,.15)}
+.topnav .nav-link.active{color:#fff;background:rgba(0,0,0,.15);font-weight:600}
+.topnav .spacer{flex:1}
+.topnav .nav-form{display:inline}
+.topnav .nav-logout{font-size:13px;padding:6px 14px;border-radius:6px;border:1px solid #fff;
+  background:#fff;color:#20a53a;cursor:pointer;transition:.15s}
+.topnav .nav-logout:hover{background:#1a8a30;color:#fff;border-color:#1a8a30}
+.subnav{display:flex;align-items:center;gap:4px;padding:8px 18px;background:#fff;
+  border-bottom:1px solid #e3e8e3;flex-wrap:wrap}
+.subnav .nav-link{color:#666;text-decoration:none;font-size:13px;padding:5px 12px;border-radius:6px}
+.subnav .nav-link:hover{color:#20a53a}
+.subnav .nav-link.active{color:#20a53a;font-weight:600;background:#eef7ef}
+@media(max-width:560px){.topnav{padding:8px 12px;gap:6px}.topnav .brand{width:100%}}
+.btn,.btn-primary{background:#fff!important;color:#20a53a!important;border:1px solid #20a53a!important;border-radius:6px!important}
+.btn:hover,.btn-primary:hover{background:#20a53a!important;color:#fff!important}
+</style>
+'''
+
+def nav_bar(active):
+    """宝塔绿顶栏（与 Quake360 一致）+ IP扫描子菜单。active 为当前子页路径。"""
+    main_items = [('/', '地址列表'), ('/history', '历史'), ('/config', '配置'),
+                  ('/logs', '日志'), ('/ipscan/', 'IP扫描')]
+    sub_items = [('/ipscan/', '仪表盘'), ('/ipscan/panel', '节点面板'),
+                 ('/ipscan/tasks', '扫描任务'), ('/ipscan/log', '扫描日志'),
+                 ('/ipscan/tools', '工具箱'), ('/ipscan/config', '系统配置')]
+    links = ''.join(
+        f'<a class="nav-link{" active" if url == "/ipscan/" else ""}" href="{url}">{name}</a>'
+        for url, name in main_items)
+    sub = ''.join(
+        f'<a class="nav-link{" active" if url == active else ""}" href="{url}">{name}</a>'
+        for url, name in sub_items)
+    return (NAV_CSS
+            + '<nav class="topnav"><span class="brand">Quake360</span>' + links
+            + '<span class="spacer"></span>'
+            + '<form method="post" action="/logout" class="nav-form">'
+            + '<button class="nav-logout" type="submit">退出</button></form></nav>'
+            + '<nav class="subnav">' + sub + '</nav>')
+
+
+# ═══════════════════════════════════════════════════════
+#  健康检查（Docker HEALTHCHECK）
+# ═══════════════════════════════════════════════════════
+@bp.route('/health')
+def health():
+    """Docker / K8s 健康检查端点"""
+    return jsonify(ok=True, status='running'), 200
+
+
+# ═══════════════════════════════════════════════════════
+#  仪表盘
+# ═══════════════════════════════════════════════════════
+@bp.route('/')
+def dashboard():
+    udp_nodes, hls_nodes = collect_nodes()
+    sel_udp = get_all_selected('udp')
+    sel_hls = get_all_selected('hls')
+    log_size = os.path.getsize(SCANNER_LOG_FILE) if os.path.exists(SCANNER_LOG_FILE) else 0
+    body = render_template_string(DASHBOARD_HTML,
+        udp_total=len(udp_nodes), hls_total=len(hls_nodes),
+        udp_sel=len(sel_udp), hls_sel=len(sel_hls),
+        scanner_on=ENABLE_SCANNER, scan_interval=SCAN_INTERVAL // 60,
+        log_exists=os.path.exists(SCANNER_LOG_FILE),
+        log_size=log_size,
+        host=request.host)
+    return render_template_string(LAYOUT, title='仪表盘', nav=nav_bar('/ipscan/'),
+                                  body=body, host=request.host)
+
+
+# ═══════════════════════════════════════════════════════
+#  节点面板
+# ═══════════════════════════════════════════════════════
+@bp.route('/panel')
+def panel():
+    udp_nodes, hls_nodes = collect_nodes()
+    udp_groups = get_groups(udp_nodes)
+    hls_groups = get_groups(hls_nodes)
+    for n in hls_nodes:
+        n['group'] = n['name']
+    sel_udp = get_all_selected('udp')
+    sel_hls = get_all_selected('hls')
+    sel_info_udp = get_all_selected_info('udp')
+    sel_info_hls = get_all_selected_info('hls')
+
+    body = render_template_string(PANEL_HTML,
+        udp_nodes=udp_nodes, hls_nodes=hls_nodes,
+        udp_groups=udp_groups, hls_groups=hls_groups,
+        sel_udp=sel_udp, sel_hls=sel_hls,
+        sel_info_udp=sel_info_udp, sel_info_hls=sel_info_hls,
+        host=request.host)
+    return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/ipscan/panel'),
+                                  body=body, host=request.host)
+
+
+# ═══════════════════════════════════════════════════════
+#  日志查看页
+# ═══════════════════════════════════════════════════════
+@bp.route('/log')
+def view_log():
+    """Web 页面实时查看扫描日志，最新日志在最上面"""
+    lines = 200
+    try:
+        n = int(request.args.get('lines', 200))
+        lines = max(10, min(n, 2000))
+    except Exception:
+        pass
+
+    log_text = ''
+    if os.path.exists(SCANNER_LOG_FILE):
+        try:
+            with open(SCANNER_LOG_FILE, 'r', encoding='utf-8') as f:
+                all_lines = f.readlines()
+                log_text = ''.join(all_lines[-lines:])
+        except Exception:
+            log_text = '读取日志失败'
+
+    body = render_template_string(LOG_HTML,
+        log_text=log_text, lines=lines,
+        log_file=SCANNER_LOG_FILE,
+        log_size=os.path.getsize(SCANNER_LOG_FILE) if os.path.exists(SCANNER_LOG_FILE) else 0,
+        host=request.host)
+    return render_template_string(LAYOUT, title='扫描日志', nav=nav_bar('/ipscan/log'),
+                                  body=body, host=request.host)
+
+
+@bp.route('/api/clear_log', methods=['POST'])
+def clear_log():
+    """清空 scanner.log（保留文件本身，截断为 0 字节后写入标记行）"""
+    try:
+        if os.path.exists(SCANNER_LOG_FILE):
+            # 截断文件为 0 字节；日志处理器以 a 模式打开，下一次写入会落到新文件末尾
+            open(SCANNER_LOG_FILE, 'w', encoding='utf-8').close()
+        logger = logging.getLogger('scanner')
+        if logger.handlers:
+            logger.info('日志已通过管理面板清空')
+        return jsonify(ok=True)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 500
+
+
+# ═══════════════════════════════════════════════════════
+#  整套 ID 页面
+# ═══════════════════════════════════════════════════════
+@bp.route('/ids/<group>')
+def group_ids(group):
+    """读取 组播ID/分组名.txt，把 ip:prot 替换为当前代理地址后展示"""
+    file_path = os.path.join(M3U_DIR, f'{group}.txt')
+    if not os.path.exists(file_path):
+        body = render_template_string(IDS_HTML,
+            group=group, lines=[], error='未找到该分组 ID 文件', host=request.host)
+        return render_template_string(LAYOUT, title=f'整套 ID - {group}',
+                                      nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+
+    proxy_prefix = f'http://{request.host}'
+    lines = []
+    with open(file_path, encoding='utf-8') as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if not line.strip():
+                continue
+            new_line = re.sub(r'http://ip:prot/udp/', f'{proxy_prefix}/udp/{group}/', line)
+            new_line = new_line.replace('http://ip:prot/', f'{proxy_prefix}/')
+            lines.append(new_line)
+
+    body = render_template_string(IDS_HTML,
+        group=group, lines=lines, error='', host=request.host)
+    return render_template_string(LAYOUT, title=f'整套 ID - {group}',
+                                  nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+
+
+# ═══════════════════════════════════════════════════════
+#  系统配置页面（含「修改登录密码」）
+# ═══════════════════════════════════════════════════════
+@bp.route('/config', methods=['GET', 'POST'])
+def config_page():
+    msg = ''
+    msg_type = ''  # success / error
+
+    if request.method == 'POST':
+        action = request.form.get('action', '')
+
+        # 修改扫描间隔
+        if action == 'set_scan_interval':
+            try:
+                val = int(request.form.get('scan_interval_min', '15'))
+            except (ValueError, TypeError):
+                val = 15
+            val = max(1, min(1440, val))
+            global SCAN_INTERVAL
+            SCAN_INTERVAL = val * 60
+            cfg_p = configparser.ConfigParser(interpolation=None)
+            cfg_p.read(CONFIG_FILE, encoding='utf-8')
+            if not cfg_p.has_section('Settings'):
+                cfg_p.add_section('Settings')
+            cfg_p.set('Settings', 'scan_interval', str(val))
+            try:
+                import scanner as _sc_mod
+                _lock = getattr(_sc_mod, 'WRITE_LOCK', None)
+            except ImportError:
+                _lock = None
+            def _w():
+                cfg_p.write(open(CONFIG_FILE, 'w', encoding='utf-8'))
+            if _lock:
+                with _lock:
+                    _w()
+            else:
+                _w()
+            config_page._runtime_scan_interval = val
+            msg, msg_type = f'扫描间隔已更新为每 {val} 分钟 ✓', 'success'
+
+    # 读取当前扫描间隔（分钟）
+    _cfg = configparser.ConfigParser(interpolation=None)
+    _cfg.read(CONFIG_FILE, encoding='utf-8')
+    _si = 15
+    if _cfg.has_section('Settings'):
+        try:
+            _si = int(_cfg.get('Settings', 'scan_interval', fallback='15'))
+        except (ValueError, TypeError):
+            pass
+    # 全局变量优先（运行时已修改过）
+    if hasattr(config_page, '_runtime_scan_interval'):
+        _si = config_page._runtime_scan_interval
+
+    body = render_template_string(CONFIG_HTML,
+        msg=msg, msg_type=msg_type,
+        scan_interval_min=_si, host=request.host)
+    return render_template_string(LAYOUT, title='系统配置', nav=nav_bar('/ipscan/config'),
+                                  body=body, host=request.host)
+
+
+@bp.route('/tasks', methods=['GET', 'POST'])
+def tasks_page():
+    msg = ''
+    msg_type = ''  # success / error
+    task_form = None
+    task_open = False
+
+    if request.method == 'POST':
+        action = request.form.get('action', '')
+
+        # 新增 / 编辑单个任务
+        if action == 'save_task':
+            name = request.form.get('name', '').strip()
+            ttype = request.form.get('type', '').strip().lower()
+            port = request.form.get('port', '').strip()
+            start_c = request.form.get('start_c', '').strip()
+            end_c = request.form.get('end_c', '').strip()
+            enabled = 'yes' if request.form.get('enabled') else 'no'
+            idx_raw = request.form.get('task_index', '').strip()
+            task_no_raw = request.form.get('task_no', '').strip()
+            fields = {'name': name, 'type': ttype, 'port': port,
+                      'start_c': start_c, 'end_c': end_c, 'enabled': enabled}
+            if ttype == 'udp':
+                fields['ip'] = request.form.get('ip', '').strip()
+                fields['multicast'] = request.form.get('multicast', '').strip()
+            else:
+                fields['base_ip'] = request.form.get('base_ip', '').strip()
+                fields['path'] = request.form.get('path', '').strip()
+
+            err = validate_task(name, ttype, fields)
+            if err:
+                msg, msg_type = err, 'error'
+                fields['task_index'] = idx_raw
+                fields['task_no'] = task_no_raw
+                task_form = fields
+                task_open = True
+            else:
+                tasks = load_tasks()
+                if idx_raw:
+                    # 编辑模式：序号不变
+                    idx = int(idx_raw)
+                    tasks = [(i, f) for (i, f) in tasks if i != idx]
+                    tasks.append((idx, fields))
+                    msg, msg_type = f'任务 #{idx} 已保存 ✓', 'success'
+                else:
+                    # 新增模式：支持自定义序号
+                    if task_no_raw:
+                        try:
+                            nidx = int(task_no_raw)
+                            if nidx < 1:
+                                raise ValueError()
+                            # 冲突检测
+                            existing_ids = {i for i, _ in tasks}
+                            if nidx in existing_ids:
+                                msg, msg_type = f'Task{nidx} 已存在，请换一个序号或留空自动分配', 'error'
+                                fields['task_index'] = idx_raw
+                                fields['task_no'] = task_no_raw
+                                task_form = fields
+                                task_open = True
+                                tasks = None  # 跳过保存
+                        except ValueError:
+                            msg, msg_type = 'Task 序号必须为正整数，或留空自动分配', 'error'
+                            fields['task_index'] = idx_raw
+                            fields['task_no'] = task_no_raw
+                            task_form = fields
+                            task_open = True
+                            tasks = None  # 跳过保存
+                    else:
+                        nidx = (max([i for i, _ in tasks], default=0) + 1)
+                    if tasks is not None:
+                        tasks.append((nidx, fields))
+                        msg, msg_type = f'任务 #{nidx} 已新增 ✓', 'success'
+                if tasks is not None:
+                    save_tasks_to_config(tasks)
+
+        # 删除任务
+        elif action == 'delete_task':
+            try:
+                idx = int(request.form.get('task_index', ''))
+                tasks = [(i, f) for (i, f) in load_tasks() if i != idx]
+                save_tasks_to_config(tasks)
+                msg, msg_type = f'任务 #{idx} 已删除 ✓', 'success'
+            except (ValueError, TypeError):
+                msg, msg_type = '任务编号无效', 'error'
+    # 当前任务列表（用于页面展示）
+    tasks = load_tasks()
+    tasks_json = [{
+        'index': i,
+        'name': f.get('name', ''),
+        'type': f.get('type', ''),
+        'enabled': f.get('enabled', 'yes'),
+        'ip': f.get('ip', ''),
+        'base_ip': f.get('base_ip', ''),
+        'port': f.get('port', ''),
+        'multicast': f.get('multicast', ''),
+        'path': f.get('path', ''),
+        'start_c': f.get('start_c', ''),
+        'end_c': f.get('end_c', ''),
+    } for i, f in tasks]
+
+    body = render_template_string(TASKS_HTML,
+        msg=msg, msg_type=msg_type,
+        tasks_json=tasks_json, task_form=task_form, task_open=task_open)
+    return render_template_string(LAYOUT, title='扫描任务', nav=nav_bar('/ipscan/tasks'),
+                                  body=body, host=request.host)
+
+
+# ── API: 选择节点（按分组存储） ──
+@bp.route('/api/select', methods=['POST'])
+def api_select():
+    t = request.args.get('type', '')
+    ip_port = request.args.get('ip_port', '')
+    node_id = request.args.get('id', '')
+    group = request.args.get('group', '')
+    if t not in ('udp', 'hls'):
+        return jsonify(ok=False, error='invalid type'), 400
+    if not re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', ip_port):
+        return jsonify(ok=False, error='invalid ip_port'), 400
+
+    gsafe = _safe_filename(group)
+    with open(os.path.join(DATA_DIR, f'{t}_{gsafe}.txt'), 'w', encoding='utf-8') as f:
+        f.write(ip_port)
+    with open(os.path.join(DATA_DIR, f'{t}_{gsafe}_info.json'), 'w', encoding='utf-8') as f:
+        json.dump({'ip_port': ip_port, 'id': node_id, 'group': group,
+                    'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')},
+                   f, ensure_ascii=False)
+    return jsonify(ok=True, type=t, group=group, ip_port=ip_port, id=node_id)
+
+# ── API: 清除（按分组清除） ──
+@bp.route('/api/clear', methods=['POST'])
+def api_clear():
+    t = request.args.get('type', '')
+    group = request.args.get('group', '')
+    if t not in ('udp', 'hls'):
+        return jsonify(ok=False, error='invalid type'), 400
+    gsafe = _safe_filename(group)
+    for ext in ('.txt', '_info.json'):
+        p = os.path.join(DATA_DIR, f'{t}_{gsafe}{ext}')
+        if os.path.exists(p):
+            os.remove(p)
+    return jsonify(ok=True, type=t, group=group)
+
+# ── API: 节点测速（单个） ──
+@bp.route('/api/speedtest')
+def api_speedtest():
+    t = request.args.get('type', '')
+    ip_port = request.args.get('ip_port', '')
+    if t not in ('udp', 'hls'):
+        return jsonify(ok=False, error='invalid type'), 400
+    if not ip_port or ':' not in ip_port:
+        return jsonify(ok=False, error='invalid ip_port'), 400
+    ip, port = ip_port.split(':', 1)
+    latency = tcp_ping(ip, port)
+    if latency < 0:
+        return jsonify(ok=True, ip_port=ip_port, latency=-1, text='超时')
+    else:
+        return jsonify(ok=True, ip_port=ip_port, latency=latency, text=f'{latency}ms')
+
+# ── API: 批量并发测速 ──
+@bp.route('/api/speedtest_batch', methods=['POST'])
+def api_speedtest_batch():
+    """接收 ip_port 列表，并发测速后返回结果"""
+    data = request.get_json(force=True)
+    ip_ports = data.get('ip_ports', [])
+    if not ip_ports:
+        return jsonify(ok=False, error='empty list'), 400
+
+    results_map = {}
+    with ThreadPoolExecutor(max_workers=min(len(ip_ports), 20)) as executor:
+        futures = {}
+        for ip_port in ip_ports:
+            if ':' in ip_port:
+                ip, port = ip_port.split(':', 1)
+                futures[executor.submit(tcp_ping, ip, port)] = ip_port
+
+        for future in as_completed(futures):
+            ip_port = futures[future]
+            try:
+                latency = future.result()
+            except Exception:
+                latency = -1
+            results_map[ip_port] = {
+                'ip_port': ip_port,
+                'latency': latency,
+                'text': f'{latency}ms' if latency >= 0 else '超时'
+            }
+
+    results = [results_map.get(ip, {'ip_port': ip, 'latency': -1, 'text': '超时'}) for ip in ip_ports]
+    return jsonify(ok=True, results=results)
+
+# ═══════════════════════════════════════════════════════
+#  ★ 核心：流式代理
+#    UDP: /udp/<group>/<channel_id>  (分组名区分相同multicast)
+#    HLS: /hls/<group>/<path>       (分组名区分相同path)
+# ═══════════════════════════════════════════════════════
+@play_bp.route('/udp/<group>/<path:channel_id>')
+def proxy_udp(group, channel_id):
+    """UDP: 根据分组名直接定位节点"""
+    server = get_selected_group('udp', group)
+    if not server:
+        return Response(
+            f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
+            f'background:#f0f2f0;color:#333">'
+            f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] UDP 节点</h2>'
+            f'<p>请先访问 <a style="color:#20a53a" href="/ipscan/panel">面板</a> 选择节点</p>'
+            f'</body></html>',
+            status=503, content_type='text/html; charset=utf-8')
+
+    channel_id = channel_id.lstrip('/')
+    upstream = f'http://{server}/udp/{channel_id}'
+    print(f'[{datetime.now().strftime("%H:%M:%S")}] [{group}] UDP 302 -> {upstream}')
+    return redirect(upstream, code=302)
+
+@play_bp.route('/hls/<group>/<path:channel_id>')
+def proxy_hls(group, channel_id):
+    """HLS: 根据分组名直接定位节点"""
+    server = get_selected_group('hls', group)
+    if not server:
+        return Response(
+            f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
+            f'background:#f0f2f0;color:#333">'
+            f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] HLS 节点</h2>'
+            f'<p>请先访问 <a style="color:#20a53a" href="/ipscan/panel">面板</a> 选择节点</p>'
+            f'</body></html>',
+            status=503, content_type='text/html; charset=utf-8')
+
+    channel_id = channel_id.lstrip('/')
+    upstream = f'http://{server}/{channel_id}'
+    print(f'[{datetime.now().strftime("%H:%M:%S")}] [{group}] HLS 302 -> {upstream}')
+    return redirect(upstream, code=302)
+
+
+# ═══════════════════════════════════════════════════════
+#  HTML 模板
+# ═══════════════════════════════════════════════════════
+
+# 统一页面外壳（含顶部导航）
+LAYOUT = r'''
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{{ title }} - Quake360 IP扫描</title>
+<style>
+:root{--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;
+--dim:#888888;--accent:#20a53a;--accent2:#20a53a;--danger:#e74c3c;--warn:#e6a23c;}
+[data-theme="light"]{--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;
+--dim:#888888;--accent:#20a53a;--accent2:#20a53a;--danger:#e74c3c;--warn:#e6a23c;}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+background:var(--bg);color:var(--text);min-height:100vh}
+main{min-height:calc(100vh - 52px)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+
+/* ── 面板 Tab (UDP/HLS 切换) ── */
+.tabs{display:flex;gap:6px;margin-bottom:14px;background:rgba(26,26,36,.6);
+  border-radius:12px;padding:5px;border:1px solid var(--border)}
+.tabs .tab{flex:1;text-align:center;padding:11px 8px;font-size:14px;cursor:pointer;
+  border-radius:8px;transition:.2s ease;color:var(--dim);border:none;background:transparent;
+  font-weight:500;letter-spacing:.5px}
+.tabs .tab:hover{color:var(--text);background:rgba(32,165,58,.08)}
+.tabs .tab.active{background:linear-gradient(135deg,var(--accent) 0%,#1a8a30 100%);
+  color:#fff;font-weight:600;box-shadow:0 4px 14px rgba(32,165,58,.45)}
+.tabs .tab .cnt{opacity:.75;font-size:12px;margin-left:3px;font-weight:400}
+.tabs .tab.active .cnt{opacity:.9}
+
+/* ── 子分组 (全部 / 各分组) ── */
+.subtabs-wrap{overflow-x:auto;white-space:nowrap;margin-bottom:14px;padding:2px 0}
+.subtabs{display:inline-flex;gap:8px;padding:2px 0}
+.subtab{font-size:12px;padding:6px 16px;border-radius:16px;cursor:pointer;
+  border:1px solid var(--border);background:var(--card);color:var(--dim);transition:.2s;
+  font-weight:500}
+.subtab:hover{color:var(--text);border-color:#3a3a4a;background:#1f1f2a}
+.subtab.active{background:linear-gradient(135deg,var(--accent) 0%,#1a8a30 100%);
+  color:#fff;border-color:transparent;font-weight:600;box-shadow:0 2px 8px rgba(32,165,58,.35)}
+.subtab.has-sel{border-color:#20a53a;color:#20a53a;background:rgba(32,165,58,.08)}
+.subtab.has-sel:hover{background:rgba(32,165,58,.15)}
+.subtab.has-sel.active{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);
+  color:#fff;border-color:transparent;box-shadow:0 2px 10px rgba(32,165,58,.4)}
+.subtab .cnt2{opacity:.75;margin-left:4px;font-weight:400}
+.subtab.active .cnt2,.subtab.has-sel.active .cnt2{opacity:.9}
+
+/* ── 节点卡片 (选择 / 已选 / hover) ── */
+.nc{background:var(--card);border:1px solid var(--border);border-radius:12px;
+  padding:14px 16px;margin-bottom:10px;display:flex;align-items:center;gap:14px;
+  cursor:pointer;transition:.2s ease;position:relative}
+.nc:hover{border-color:var(--accent);background:linear-gradient(135deg,rgba(32,165,58,.06) 0%,rgba(32,165,58,.02) 100%);
+  transform:translateX(2px);box-shadow:-2px 0 0 0 var(--accent)}
+.nc.sel{border-color:#20a53a;background:linear-gradient(135deg,rgba(32,165,58,.08) 0%,rgba(32,165,58,.02) 100%);
+  box-shadow:0 0 0 1px rgba(32,165,58,.4) inset,-2px 0 0 0 #20a53a}
+.nc.sel::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;
+  background:linear-gradient(180deg,#20a53a 0%,#1a8a30 100%);border-radius:12px 0 0 12px}
+.nc .ni{flex:1;min-width:0}
+.nc .name{font-size:14px;font-weight:600;color:var(--text);letter-spacing:.3px}
+.nc .ip{font-size:13px;color:#20a53a;font-family:'Cascadia Code','Consolas',monospace;margin-top:5px;letter-spacing:.5px;font-weight:500}
+.nc .extra{font-size:12px;color:#888;margin-top:4px;font-family:monospace;font-weight:500}
+[data-theme="light"] .nc .ip{color:#20a53a}
+[data-theme="light"] .nc .extra{color:#1a8a30}
+.nc.sel .name{color:#20a53a}
+
+/* ── pick 按钮 (选择 / 已选) ── */
+.nc .pick{padding:7px 20px;border-radius:8px;font-size:12px;cursor:pointer;
+  transition:.2s ease;flex-shrink:0;font-weight:600;letter-spacing:1px;min-width:60px;text-align:center;
+  border:1px solid var(--accent);background:transparent;color:var(--accent)}
+.nc:hover .pick{background:rgba(32,165,58,.15);transform:scale(1.05)}
+.nc.sel .pick{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);
+  color:#fff;border-color:transparent;font-weight:700;
+  box-shadow:0 2px 10px rgba(32,165,58,.4);text-shadow:0 1px 2px rgba(0,0,0,.2)}
+.nc.sel:hover .pick{transform:scale(1.05);box-shadow:0 4px 14px rgba(32,165,58,.55)}
+[data-theme="light"] .nc{background:#fff;border-color:#e5e7eb}
+[data-theme="light"] .nc .name{color:var(--text)}
+[data-theme="light"] .nc.sel .name{color:#1a8a30}
+[data-theme="light"] .nc .pick{border-color:#20a53a;color:#20a53a}
+[data-theme="light"] .nc:hover .pick{background:rgba(32,165,58,.1)}
+[data-theme="light"] .nc.sel .pick{background:linear-gradient(135deg,#1a8a30 0%,#059669 100%)}
+[data-theme="light"] .tabs{background:#f3f4f6;border-color:#e5e7eb}
+[data-theme="light"] .tabs .tab{color:#6b7280}
+[data-theme="light"] .tabs .tab:hover{color:var(--text);background:rgba(32,165,58,.06)}
+[data-theme="light"] .subtab{background:#fff;border-color:#e5e7eb;color:#6b7280}
+[data-theme="light"] .subtab:hover{border-color:#20a53a;color:#20a53a}
+[data-theme="light"] .subtab.active{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);color:#fff;border-color:transparent}
+</style>
+</head>
+<body>
+{{ nav|safe }}
+<main>
+{{ body|safe }}
+</main>
+<script>
+(function(){
+  var t = localStorage.getItem('theme') || 'light';
+  document.documentElement.setAttribute('data-theme', t);
+  var btn = document.getElementById('theme-toggle');
+  if(btn) btn.textContent = t==='light'?'☀️':'🌙';
+  window.toggleTheme = function(){
+    var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    var nxt = cur==='dark'?'light':'dark';
+    document.documentElement.setAttribute('data-theme', nxt);
+    localStorage.setItem('theme', nxt);
+    if(btn) btn.textContent = nxt==='light'?'☀️':'🌙';
+  };
+})();
+</script>
+</body>
+</html>
+'''
+
+DASHBOARD_HTML = r'''
+<div class="db" style="max-width:960px;margin:0 auto;padding:24px 16px 40px">
+  <h2 style="font-size:20px;color:var(--text);margin-bottom:4px">系统概览</h2>
+  <p style="font-size:12px;color:var(--dim);margin-bottom:20px">IPTV 节点管理系统 · 代理地址前缀 http://{{ host }}</p>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px">
+    <div class="stat"><div class="num" style="color:var(--accent)">{{ udp_total }}</div><div class="lbl">UDP 节点总数</div></div>
+    <div class="stat"><div class="num" style="color:var(--accent)">{{ hls_total }}</div><div class="lbl">HLS 节点总数</div></div>
+    <div class="stat"><div class="num" style="color:var(--accent2)">{{ udp_sel }}</div><div class="lbl">UDP 已选分组</div></div>
+    <div class="stat"><div class="num" style="color:var(--accent2)">{{ hls_sel }}</div><div class="lbl">HLS 已选分组</div></div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:14px">
+    <div class="stat wide">
+      <div class="lbl">扫描器状态</div>
+      <div class="val">{% if scanner_on %}✅ 已启用（每 {{ scan_interval }} 分钟）{% else %}⛔ 已禁用{% endif %}</div>
+    </div>
+    <div class="stat wide">
+      <div class="lbl">扫描日志</div>
+      <div class="val">{% if log_exists %}📄 {{ "%.1f"|format(log_size/1024) }} KB{% else %}📭 暂无日志{% endif %}</div>
+    </div>
+  </div>
+
+  <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:24px">
+    <a href="/ipscan/panel" style="padding:10px 22px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-size:14px;font-weight:600">➡️ 进入节点面板</a>
+    <a href="/ipscan/log" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">📋 查看日志</a>
+    <a href="/ipscan/config" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">⚙️ 系统配置</a>
+  </div>
+</div>
+<style>
+.stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
+.stat.wide{padding:14px 18px}
+.stat .num{font-size:30px;font-weight:700;line-height:1.1}
+.stat .lbl{font-size:12px;color:var(--dim);margin-top:6px}
+.stat .val{font-size:14px;color:var(--text);margin-top:4px}
+</style>
+'''
+
+CONFIG_HTML = r'''
+<div class="container" style="max-width:680px;margin:0 auto;padding:24px 16px 40px">
+  <h1 style="font-size:22px;color:var(--text);margin-bottom:18px">⚙️ 系统配置</h1>
+
+  {% if msg %}
+  <p class="msg {{ 'msg-success' if msg_type=='success' else 'msg-error' }}">{{ msg }}</p>
+  {% endif %}
+
+  <!-- 系统设置（扫描间隔） -->
+  <div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:24px;margin-bottom:22px">
+    <!-- 扫描间隔（单行紧凑） -->
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <h2 style="font-size:15px;color:var(--text);margin:0;white-space:nowrap">⏱️ 扫描间隔</h2>
+      <form method="post" action="/ipscan/config" style="display:flex;align-items:center;gap:6px;margin:0">
+        <input type="hidden" name="action" value="set_scan_interval">
+        <span style="font-size:13px;color:var(--text);white-space:nowrap">每隔</span>
+        <input type="number" name="scan_interval_min" value="{{ scan_interval_min }}" min="1" max="1440" required
+               style="width:64px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;text-align:center;outline:none">
+        <span style="font-size:13px;color:var(--text)">分钟自动扫描</span>
+        <button class="btn btn-primary" type="submit" style="padding:6px 16px;font-size:13px">保存</button>
+      </form>
+    </div>
+  </div>
+</div>
+<style>
+input[type=password], input[type=text]{width:100%;padding:11px 14px;border-radius:10px;border:1px solid var(--border);
+background:var(--bg);color:var(--text);font-size:14px;outline:none;margin-bottom:4px}
+input[type=text]:focus,input[type=password]:focus{border-color:var(--accent)}
+.btn{padding:9px 22px;border-radius:10px;border:none;font-size:14px;cursor:pointer;font-weight:600;transition:all .2s}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-primary:hover{background:#1a8a30}
+.msg{font-size:14px;margin-bottom:16px;padding:10px 16px;border-radius:8px}
+.msg-success{background:#064e3b;color:#6ee7b7}
+.msg-error{background:#7f1d1d;color:#fca5a5}
+.hint{font-size:12px;color:var(--warn);margin-top:10px}
+[data-theme="light"] input[type=password],[data-theme="light"] input[type=text]{background:#fff;border-color:#d1d5db;color:var(--text)}
+</style>
+'''
+
+TASKS_HTML = r'''
+  <div class="container" style="max-width:900px;margin:0 auto;padding:24px 16px 40px">
+  <h1 style="font-size:22px;color:var(--text);margin-bottom:18px">📡 扫描任务管理</h1>
+  {% if msg %}
+  <p class="msg {{ 'msg-success' if msg_type=='success' else 'msg-error' }}">{{ msg }}</p>
+  {% endif %}
+  <!-- 扫描任务管理 -->
+  <div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;margin-bottom:22px">
+    <div style="display:flex;align-items:center;margin-bottom:14px">
+      <h2 style="font-size:16px;color:var(--text)">📡 扫描任务管理 <span style="font-size:12px;color:var(--dim)">（共 <span id="task-total">{{ tasks_json|length }}</span> 个）</span></h2>
+      <span style="flex:1"></span>
+      <button class="btn btn-primary" type="button" onclick="openAdd()">➕ 新增任务</button>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+      <span style="font-size:12px;color:var(--dim)">筛选:</span>
+      <select id="filter-type" class="filter-sel" onchange="renderTasks()">
+        <option value="all">全部类型</option>
+        <option value="udp">UDP 组播</option>
+        <option value="hls">HLS 酒店</option>
+      </select>
+      <select id="filter-status" class="filter-sel" onchange="renderTasks()">
+        <option value="all">全部状态</option>
+        <option value="on">启用</option>
+        <option value="off">禁用</option>
+      </select>
+      <span style="font-size:12px;color:var(--dim);margin-left:auto">显示 <b id="task-shown" style="color:#20a53a">{{ tasks_json|length }}</b> 个</span>
+    </div>
+    <div id="task-list"></div>
+  </div>
+</div>
+<!-- 任务编辑弹窗 -->
+<div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;align-items:center;justify-content:center;padding:16px">
+  <div style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;width:100%;max-width:460px;max-height:90vh;overflow-y:auto">
+    <h3 id="modal-title" style="font-size:17px;color:var(--text);margin-bottom:16px">新增任务</h3>
+    <form id="task-form" method="post" action="/ipscan/tasks">
+      <input type="hidden" name="action" value="save_task">
+      <input type="hidden" name="task_index" id="task_index" value="">
+      <label class="fld" id="lbl-task-no">Task 序号
+        <input type="text" id="f_task_no" name="task_no" placeholder="留空自动递增（如 3 可补上被删的 Task3）">
+        <span style="font-size:11px;color:var(--dim)">留空则按最大序号+1自动分配，填写可补上被删除的序号</span>
+      </label>
+      <label class="fld">任务名称
+        <input type="text" id="f_name" name="name" placeholder="如 广东广州电信" required>
+      </label>
+      <!-- 智能地址解析 -->
+      <div style="background:linear-gradient(135deg,#1e1b4b,#172554);border:1px solid var(--accent);border-radius:10px;padding:12px 14px;margin-bottom:14px">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
+          <span style="font-size:14px">🪄 智能地址解析</span>
+          <span style="font-size:11px;color:var(--dim);margin-left:auto">粘贴地址自动识别填入</span>
+        </div>
+        <textarea id="f_parse" placeholder="粘贴组播/HLS地址，如：&#10;组播：http://14.19.178.43:4022/udp/239.77.0.129:5146&#10;酒店HLS：http://58.255.201.70:10443/tsfile/live/1003_1.m3u8?key=txiptv" style="width:100%;min-height:62px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;font-family:monospace;padding:8px 10px;outline:none;resize:vertical;line-height:1.5"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button type="button" class="btn btn-primary" style="flex:1" onclick="smartParse()">⚡ 一键识别并填入</button>
+          <button type="button" class="btn" style="border:1px solid var(--border);background:transparent;color:var(--dim)" onclick="document.getElementById('f_parse').value=''">清空</button>
+        </div>
+      </div>
+      <label class="fld">任务类型
+        <div style="display:flex;gap:10px;margin-top:6px">
+          <label style="flex:1"><input type="radio" name="type" value="udp" onchange="toggleType()" checked> UDP 组播</label>
+          <label style="flex:1"><input type="radio" name="type" value="hls" onchange="toggleType()"> HLS 直播</label>
+        </div>
+      </label>
+      <div id="udp-fields">
+        <label class="fld">服务器 IP
+          <input type="text" id="f_ip" name="ip" placeholder="如 113.101.245.14" oninput="onIpInput()">
+        </label>
+        <label class="fld">组播地址
+          <input type="text" id="f_multicast" name="multicast" placeholder="如 239.77.0.112:5146">
+        </label>
+      </div>
+      <div id="hls-fields" style="display:none">
+        <label class="fld">服务器 IP
+          <input type="text" id="f_base_ip" name="base_ip" placeholder="如 222.89.96.36" oninput="onIpInput()">
+        </label>
+        <label class="fld">路径 (path)
+          <input type="text" id="f_path" name="path" placeholder="如 /hls/2/index.m3u8">
+        </label>
+      </div>
+      <label class="fld">端口 (port)
+        <input type="text" id="f_port" name="port" placeholder="如 9988" required>
+      </label>
+      <div class="cseg-wrap">
+        <label class="fld">C 段范围 <span style="font-size:11px;color:var(--dim)">— 基于服务器 IP 的 C 段，输入偏移量自动计算起止</span>
+          <div style="display:flex;gap:12px;align-items:flex-end">
+            <div style="flex:1">
+              <span style="font-size:12px;color:var(--dim)">起始 C 段 (start_c)</span>
+              <input type="text" id="f_start_c" name="start_c" placeholder="自动计算" readonly style="background:rgba(32,165,58,.06);border-color:rgba(32,165,58,.25);color:#4ade80;font-weight:600;margin-top:4px">
+            </div>
+            <div class="stepper">
+              <span style="font-size:12px;color:var(--dim);text-align:center;display:block">偏移 ±N</span>
+              <div class="stepper-box">
+                <button type="button" onclick="adjustRange(-1)" title="减少">−</button>
+                <input type="text" id="f_range" value="5" inputmode="numeric" oninput="recalcRange()">
+                <button type="button" onclick="adjustRange(1)" title="增加">+</button>
+              </div>
+            </div>
+            <div style="flex:1">
+              <span style="font-size:12px;color:var(--dim)">结束 C 段 (end_c)</span>
+              <input type="text" id="f_end_c" name="end_c" placeholder="自动计算" readonly style="background:rgba(32,165,58,.06);border-color:rgba(32,165,58,.25);color:#4ade80;font-weight:600;margin-top:4px">
+            </div>
+          </div>
+          <div id="cseg-info" style="font-size:11px;color:var(--dim);margin-top:6px">服务器 IP C 段: <b id="baseC-disp" style="color:#4ade80;font-family:monospace">--</b> &nbsp;|&nbsp; 范围: ±<b id="range-disp" style="color:#4ade80;font-family:monospace">5</b> &nbsp;|&nbsp; 结果: <b id="range-res" style="color:#4ade80;font-family:monospace">-- ~ --</b></div>
+        </label>
+      </div>
+      <label class="fld" style="flex-direction:row;align-items:center;gap:8px">
+        <input type="checkbox" id="f_enabled" name="enabled" checked style="width:auto"> 启用此任务
+      </label>
+      <div class="modal-btns">
+        <button type="button" class="btn" onclick="closeModal()" style="border:1px solid var(--border);background:transparent;color:var(--dim)">取消</button>
+        <button type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+<!-- 删除用隐藏表单 -->
+<form id="del-form" method="post" action="/ipscan/tasks" style="display:none">
+  <input type="hidden" name="action" value="delete_task">
+  <input type="hidden" name="task_index" id="del_index">
+</form>
+<style>
+input[type=password], input[type=text]{width:100%;padding:11px 14px;border-radius:10px;border:1px solid var(--border);
+background:var(--bg);color:var(--text);font-size:14px;outline:none;margin-bottom:4px}
+input[type=text]:focus,input[type=password]:focus{border-color:var(--accent)}
+.fld{display:flex;flex-direction:column;font-size:13px;color:var(--dim);margin-bottom:14px}
+.btn{padding:9px 22px;border-radius:10px;border:none;font-size:14px;cursor:pointer;font-weight:600;transition:all .2s}
+.btn-primary{background:var(--accent);color:#fff}
+.btn-primary:hover{background:#1a8a30}
+.btn-group{margin-top:14px}
+.modal-btns{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+.msg{font-size:14px;margin-bottom:16px;padding:10px 16px;border-radius:8px}
+.msg-success{background:#064e3b;color:#6ee7b7}
+.msg-error{background:#7f1d1d;color:#fca5a5}
+.hint{font-size:12px;color:var(--warn);margin-top:10px}
+.stepper{display:flex;flex-direction:column;gap:4px;align-items:center}
+.stepper-box{display:flex;align-items:center;border:1px solid var(--warn);border-radius:8px;overflow:hidden;background:rgba(245,158,11,.06);height:40px}
+.stepper-box button{width:30px;height:100%;background:transparent;border:none;color:var(--warn);font-size:16px;font-weight:700;cursor:pointer;line-height:1;transition:.15s}
+.stepper-box button:hover{background:rgba(245,158,11,.18)}
+.stepper-box button:active{background:rgba(245,158,11,.3)}
+.stepper-box input{width:42px;text-align:center;background:transparent;border:none;color:var(--warn);font-size:14px;font-weight:700;font-family:monospace;outline:none;min-width:0}
+.stepper-box input::-webkit-inner-spin-button,.stepper-box input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.task-item{display:flex;align-items:center;gap:12px;background:var(--bg);border:1px solid var(--border);
+border-radius:10px;padding:12px 14px;margin-bottom:8px}
+.task-item .tmain{flex:1;min-width:0}
+.task-item .tname{font-size:14px;font-weight:600;color:var(--text)}
+[data-theme="light"] .task-item .tname{color:var(--text)}
+.task-item .tmeta{font-size:12.5px;font-family:'Cascadia Code','Consolas',monospace;margin-top:4px;word-break:break-all;line-height:1.7}
+.task-item .tmeta .m-ip{color:#20a53a;font-weight:500}
+.task-item .tmeta .m-extra{color:#888;font-weight:500}
+.task-item .tmeta .m-range{color:#fbbf24;font-weight:600}
+[data-theme="light"] .task-item .tmeta .m-ip{color:#20a53a}
+[data-theme="light"] .task-item .tmeta .m-extra{color:#1a8a30}
+[data-theme="light"] .task-item .tmeta .m-range{color:#d97706}
+.badge{font-size:11px;padding:2px 8px;border-radius:6px;font-weight:600}
+.badge-udp{background:rgba(32,165,58,.15);color:#20a53a}
+.badge-hls{background:rgba(32,165,58,.15);color:#4ade80}
+.badge-on{background:rgba(32,165,58,.15);color:#4ade80}
+.badge-off{background:rgba(239,68,68,.15);color:#f87171}
+.task-idx{font-size:14px;padding:2px 9px;border-radius:6px;font-weight:700;background:rgba(32,165,58,.22);color:#c4b5fd;margin-right:6px;vertical-align:middle}
+.task-btns{display:flex;gap:6px;flex-shrink:0}
+.tbtn{font-size:12px;padding:5px 12px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;transition:.15s}
+.tbtn:hover{border-color:var(--accent);color:var(--accent)}
+.tbtn.del:hover{border-color:var(--danger);color:var(--danger)}
+.empty{padding:24px;text-align:center;color:var(--dim);font-size:13px;background:var(--bg);border:1px dashed var(--border);border-radius:10px}
+.filter-sel{padding:7px 12px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;outline:none;cursor:pointer;margin-bottom:0;transition:border-color .2s}
+.filter-sel:focus{border-color:var(--accent)}
+.filter-sel:hover{border-color:#444}
+[data-theme="light"] .filter-sel{background:#fff;border-color:#d1d5db;color:var(--text)}
+[data-theme="light"] .task-item{background:#fff;border-color:#e5e7eb}
+[data-theme="light"] .empty{background:#f9fafb;border-color:#e5e7eb}
+[data-theme="light"] input[type=text],[data-theme="light"] input[type=password]{background:#fff;border-color:#d1d5db;color:var(--text)}
+[data-theme="light"] .stepper-box{border-color:#d97706;background:rgba(217,119,6,.06)}
+[data-theme="light"] textarea{background:#fff;border-color:#d1d5db;color:var(--text)}
+</style>
+<script>
+var tasksJson = {{ tasks_json|tojson|safe }};
+var prefill = {% if task_form %}{{ task_form|tojson|safe }}{% else %}null{% endif %};
+
+function renderTasks(){
+  var box = document.getElementById('task-list');
+  var fType = document.getElementById('filter-type') ? document.getElementById('filter-type').value : 'all';
+  var fStatus = document.getElementById('filter-status') ? document.getElementById('filter-status').value : 'all';
+  var list = [];
+  for(var i=0;i<tasksJson.length;i++){
+    var tr = tasksJson[i];
+    if(fType!=='all' && (tr.type||'udp')!==fType) continue;
+    if(fStatus!=='all'){
+      var on0 = (tr.enabled||'yes')==='yes';
+      if(fStatus==='on' && !on0) continue;
+      if(fStatus==='off' && on0) continue;
+    }
+    list.push(tr);
+  }
+  if(!tasksJson.length){
+    box.innerHTML = '<div class="empty">暂无任务，点击右上角「➕ 新增任务」添加</div>';
+    return;
+  }
+  if(!list.length){
+    box.innerHTML = '<div class="empty">没有符合筛选条件的任务</div>';
+    return;
+  }
+  var h = '';
+  for(var i=0;i<list.length;i++){
+    var t = list[i];
+    var isUdp = (t.type||'udp')==='udp';
+    var server = isUdp ? (t.ip||'') : (t.base_ip||'');
+    var extra = isUdp ? ('组播: '+(t.multicast||'-')) : ('路径: '+(t.path||'-'));
+    var range = (t.start_c||'?')+' - '+(t.end_c||'?');
+    var on = (t.enabled||'yes')==='yes';
+    h += '<div class="task-item">';
+    h += '<div class="tmain"><div class="tname"><span class="task-idx">'+t.index+'</span> '+esc(t.name)+' ';
+    h += '<span class="badge '+(isUdp?'badge-udp':'badge-hls')+'">'+(isUdp?'UDP':'HLS')+'</span> ';
+    h += '<span class="badge '+(on?'badge-on':'badge-off')+'">'+(on?'启用':'禁用')+'</span></div>';
+    h += '<div class="tmeta"><span class="m-ip">'+esc(server)+':'+esc(t.port||'')+'</span> &nbsp;|&nbsp; <span class="m-range">C段 '+esc(range)+'</span> &nbsp;|&nbsp; <span class="m-extra">'+esc(extra)+'</span></div></div>';
+    h += '<div class="task-btns">';
+    h += '<button class="tbtn" onclick="openEdit('+t.index+')">编辑</button>';
+    h += '<button class="tbtn del" onclick="deleteTask('+t.index+')">删除</button>';
+    h += '</div></div>';
+  }
+  box.innerHTML = h;
+  var shown = document.getElementById('task-shown');
+  if(shown) shown.textContent = list.length;
+}
+
+function esc(s){ s = s==null?'':String(s); return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function openAdd(){
+  document.getElementById('task-form').reset();
+  document.getElementById('task_index').value = '';
+  document.getElementById('f_task_no').value = '';
+  document.getElementById('f_task_no').disabled = false;
+  document.getElementById('f_task_no').placeholder = '留空自动递增（如 3 可补上被删的 Task3）';
+  document.getElementById('lbl-task-no').style.display = '';
+  document.getElementById('modal-title').textContent = '新增任务';
+  document.querySelector('input[name=type][value=udp]').checked = true;
+  document.getElementById('f_enabled').checked = true;
+  baseC = null;
+  autoFilledName = '';
+  lastFetchedIp = '';
+  document.getElementById('f_range').value = '5';
+  document.getElementById('f_start_c').value = '';
+  document.getElementById('f_end_c').value = '';
+  updateCInfo();
+  toggleType();
+  document.getElementById('modal').style.display = 'flex';
+}
+function openEdit(idx){
+  var t = null;
+  for(var i=0;i<tasksJson.length;i++){ if(tasksJson[i].index===idx){ t=tasksJson[i]; break; } }
+  if(!t) return;
+  document.getElementById('task_index').value = idx;
+  document.getElementById('modal-title').textContent = '编辑任务 #'+idx;
+  document.getElementById('f_task_no').value = idx;
+  document.getElementById('f_task_no').disabled = true;
+  document.getElementById('f_task_no').placeholder = '编辑时序号不可修改';
+  document.getElementById('lbl-task-no').style.display = '';
+  document.getElementById('f_name').value = t.name||'';
+  autoFilledName = '';
+  lastFetchedIp = '';
+  document.querySelector('input[name=type][value='+(t.type||'udp')+']').checked = true;
+  document.getElementById('f_port').value = t.port||'';
+  document.getElementById('f_ip').value = t.ip||'';
+  document.getElementById('f_base_ip').value = t.base_ip||'';
+  document.getElementById('f_multicast').value = t.multicast||'';
+  document.getElementById('f_path').value = t.path||'';
+  document.getElementById('f_enabled').checked = (t.enabled||'yes')==='yes';
+  // 由已存的 start_c/end_c 反推基准 C 段与偏移，保证信息行显示一致
+  var sc = parseInt(t.start_c,10), ec = parseInt(t.end_c,10);
+  if(!isNaN(sc) && !isNaN(ec)){
+    var diff = ec - sc;
+    var r = Math.max(0, Math.round(diff/2));
+    baseC = sc + r;
+    document.getElementById('f_range').value = r;
+  } else {
+    baseC = null;
+    document.getElementById('f_range').value = '5';
+  }
+  document.getElementById('f_start_c').value = t.start_c||'';
+  document.getElementById('f_end_c').value = t.end_c||'';
+  updateCInfo();
+  toggleType();
+  document.getElementById('modal').style.display = 'flex';
+}
+function toggleType(){
+  var t = document.querySelector('input[name=type]:checked').value;
+  document.getElementById('udp-fields').style.display = (t==='udp')?'block':'none';
+  document.getElementById('hls-fields').style.display = (t==='hls')?'block':'none';
+  onIpInput();
+}
+
+// ═══ 智能地址解析 ═══
+var baseC = null;
+var autoFilledName = '';   // 最近一次自动填入的任务名称（用于判断是否需要覆盖用户手动修改）
+var lastFetchedIp = '';    // 已请求过归属地的 IP，避免重复请求
+
+function getActiveIpId(){
+  var t = document.querySelector('input[name=type]:checked').value;
+  return t==='udp' ? 'f_ip' : 'f_base_ip';
+}
+function onIpInput(){
+  var ip = document.getElementById(getActiveIpId()).value.trim();
+  var m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if(m){
+    if(baseC === null){
+      setBaseC(parseInt(m[3],10));   // 仅未设定基准时跟随服务器 IP 的 C 段
+    }
+    fetchIpName(ip);                  // 自动获取归属地+运营商填入任务名称
+  }
+}
+function fetchIpName(ip){
+  if(!ip || ip === lastFetchedIp) return;
+  lastFetchedIp = ip;
+  fetch('/ipscan/api/ip_info?ip=' + encodeURIComponent(ip))
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if(d && d.ok && d.name){
+        var cur = document.getElementById('f_name').value.trim();
+        // 仅当名称仍为空，或仍是上一次自动填入的值时才覆盖（保留用户手动修改）
+        if(cur === '' || cur === autoFilledName){
+          document.getElementById('f_name').value = d.name;
+          autoFilledName = d.name;
+        }
+      }
+    })
+    .catch(function(){ /* 查询失败静默忽略，不影响其它填写 */ });
+}
+function setBaseC(c){ if(isNaN(c)) return; baseC = c; recalcRange(); }
+function updateCInfo(){
+  document.getElementById('baseC-disp').textContent = (baseC===null?'--':baseC);
+  var r = parseInt(document.getElementById('f_range').value,10); if(isNaN(r)) r=0;
+  document.getElementById('range-disp').textContent = r;
+  if(baseC===null){ document.getElementById('range-res').textContent = '-- ~ --'; return; }
+  var s = Math.max(0, baseC - r), e = Math.min(255, baseC + r);
+  document.getElementById('range-res').textContent = s+' ~ '+e;
+}
+function recalcRange(){
+  var r = parseInt(document.getElementById('f_range').value,10);
+  if(isNaN(r)||r<0) r=0; if(r>255) r=255;
+  if(baseC === null){ updateCInfo(); return; }
+  document.getElementById('f_start_c').value = Math.max(0, baseC - r);
+  document.getElementById('f_end_c').value = Math.min(255, baseC + r);
+  updateCInfo();
+}
+function adjustRange(d){
+  var el = document.getElementById('f_range');
+  var v = parseInt(el.value,10); if(isNaN(v)) v=0;
+  v = Math.max(0, Math.min(255, v + d));
+  el.value = v;
+  if(baseC === null){
+    var sc = parseInt(document.getElementById('f_start_c').value,10);
+    baseC = isNaN(sc) ? 0 : sc;
+  }
+  recalcRange();
+}
+function smartParse(){
+  var raw = document.getElementById('f_parse').value.trim();
+  if(!raw){ alert('请先粘贴地址内容'); return; }
+  // 清洗：把被换行截断的 URL 重新拼成完整的一行
+  var cleaned = raw.replace(/(\r\n|\r|\n)/g,' ');
+  cleaned = cleaned.replace(/\s+(https?:)/gi,'\n$1');
+  var lines = cleaned.split('\n').map(function(l){ return l.trim().replace(/\s+/g,''); });
+  var res = null;
+  for(var i=0;i<lines.length;i++){
+    var m = lines[i].match(/https?:\/\/([\d.]+):(\d+)\/udp\/([\d.]+):(\d+)/i);
+    if(m){ res = {type:'udp', ip:m[1], port:m[2], multicast:m[3]+':'+m[4], baseC:parseInt(m[1].split('.')[2],10)}; break; }
+  }
+  if(!res){
+    for(var j=0;j<lines.length;j++){
+      var m2 = lines[j].match(/https?:\/\/([\d.]+):(\d+)(\/.*)/i);
+      if(m2){ res = {type:'hls', ip:m2[1], port:m2[2], path:m2[3], baseC:parseInt(m2[1].split('.')[2],10)}; break; }
+    }
+  }
+  if(!res){ alert('未能识别地址，请检查格式（需含 IP:端口，以及 /udp/ 或路径）'); return; }
+  // 填充表单
+  document.querySelector('input[name=type][value='+res.type+']').checked = true;
+  toggleType();
+  if(res.type==='udp'){
+    document.getElementById('f_ip').value = res.ip;
+    document.getElementById('f_multicast').value = res.multicast;
+  } else {
+    document.getElementById('f_base_ip').value = res.ip;
+    document.getElementById('f_path').value = res.path;
+  }
+  document.getElementById('f_port').value = res.port;
+  baseC = res.baseC;
+  recalcRange();
+  fetchIpName(res.ip);   // 解析后自动命名任务名称（归属地+运营商）
+}
+function closeModal(){ document.getElementById('modal').style.display = 'none'; }
+function deleteTask(idx){
+  if(!confirm('确定删除任务 #'+idx+'？\n删除后该任务对应的节点文件将不再显示（文件不会自动删除）。')) return;
+  document.getElementById('del_index').value = idx;
+  document.getElementById('del-form').submit();
+}
+document.getElementById('modal').addEventListener('click', function(e){
+  if(e.target === this) closeModal();
+});
+
+// 校验失败回显
+if(prefill){
+  document.getElementById('task_index').value = prefill.task_index||'';
+  document.getElementById('modal-title').textContent = prefill.task_index ? ('编辑任务 #'+prefill.task_index) : '新增任务';
+  document.getElementById('f_task_no').value = prefill.task_no||'';
+  document.getElementById('f_task_no').disabled = !!prefill.task_index;
+  document.getElementById('f_name').value = prefill.name||'';
+  document.querySelector('input[name=type][value='+(prefill.type||'udp')+']').checked = true;
+  document.getElementById('f_port').value = prefill.port||'';
+  document.getElementById('f_ip').value = prefill.ip||'';
+  document.getElementById('f_base_ip').value = prefill.base_ip||'';
+  document.getElementById('f_multicast').value = prefill.multicast||'';
+  document.getElementById('f_path').value = prefill.path||'';
+  var psc = parseInt(prefill.start_c,10), pec = parseInt(prefill.end_c,10);
+  if(!isNaN(psc) && !isNaN(pec)){
+    var pdiff = pec - psc;
+    var pr = Math.max(0, Math.round(pdiff/2));
+    baseC = psc + pr;
+    document.getElementById('f_range').value = pr;
+  } else {
+    baseC = null;
+    document.getElementById('f_range').value = '5';
+  }
+  document.getElementById('f_start_c').value = prefill.start_c||'';
+  document.getElementById('f_end_c').value = prefill.end_c||'';
+  document.getElementById('f_enabled').checked = (prefill.enabled||'yes')==='yes';
+  updateCInfo();
+  toggleType();
+  document.getElementById('modal').style.display = 'flex';
+}
+
+renderTasks();
+</script>
+'''
+
+LOG_HTML = r'''
+<div class="log-page">
+<div class="top">
+  <h1><span class="icon">📋</span>扫描日志</h1>
+  <span class="info">{{ "%.1f"|format(log_size/1024) if log_size else 0 }} KB</span>
+  <span class="info">{{ lines }} 行</span>
+  <span class="spacer"></span>
+  <div class="auto-row">
+    <label class="auto-refresh"><input type="checkbox" id="auto" checked onchange="toggleAuto()"> 自动刷新</label>
+    <button class="clear-log" onclick="clearLog()">清空日志</button>
+    <button class="scan-now" id="scanNowBtn" onclick="triggerScan()">🔄 立即扫描</button>
+    <button class="refresh" onclick="location.reload()">刷新</button>
+  </div>
+</div>
+<div class="log-wrap">
+{% if log_text %}
+{% for line in log_text.split('\n') %}
+{% set cls = 'err' if 'ERROR' in line or 'CRITICAL' in line else ('warn' if 'WARNING' in line else 'info') %}
+<div class="log-line {{ cls }}">{{ line }}</div>
+{% endfor %}
+{% else %}
+<div class="empty"><span class="icon">📭</span>暂无日志</div>
+{% endif %}
+</div>
+</div>
+<style>
+:root {--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;--dim:#888888;--accent:#20a53a;--warn:#e6a23c;--err:#e74c3c;--ok:#20a53a}
+.log-page{font-family:'Consolas','Courier New',monospace;min-height:calc(100vh - 52px);overflow-x:hidden}
+.top{background:var(--card);border-bottom:1px solid var(--border);padding:10px 20px;display:flex;align-items:center;gap:14px}
+.top h1{font-size:15px;color:var(--text);white-space:nowrap;display:flex;align-items:center;gap:6px}
+.top .info{font-size:11px;color:var(--dim);white-space:nowrap}
+.top .spacer{flex:1;min-width:0}
+.top a,.top button{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none;transition:.15s;white-space:nowrap}
+.top a:hover,.top button:hover{border-color:var(--accent);color:var(--accent)}
+.top .refresh:hover{border-color:var(--ok);color:var(--ok)}
+.top .clear-log:hover{border-color:var(--err);color:var(--err)}
+.top .scan-now{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid rgba(32,165,58,.4);background:rgba(32,165,58,.08);color:var(--ok);cursor:pointer;transition:.15s;white-space:nowrap;font-weight:600}
+.top .scan-now:hover{border-color:var(--ok);background:rgba(32,165,58,.15);color:#fff}
+.top .scan-now:disabled{opacity:.5;cursor:not-allowed}
+.log-wrap{max-width:1200px;margin:0 auto;padding:12px 20px 40px}
+.log-line{font-size:13px;line-height:1.8;white-space:pre-wrap;word-break:break-all;padding:2px 8px;border-radius:3px;margin:1px 0;transition:background .1s}
+.log-line:hover{background:rgba(255,255,255,.03)}
+.log-line.info{color:var(--text)}
+.log-line.warn{color:var(--warn);background:rgba(234,179,8,.05)}
+.log-line.err{color:var(--err);background:rgba(239,68,68,.05)}
+.empty{text-align:center;padding:80px 20px;color:var(--dim);font-size:14px}
+.empty .icon{font-size:40px;display:block;margin-bottom:12px;opacity:.3}
+@media(max-width:768px){
+  .top{flex-wrap:wrap;padding:10px 14px;gap:8px}
+  .top h1{font-size:14px;width:100%}
+  .top .info{font-size:10px;order:10}
+  .top .auto-row{order:20;display:flex;align-items:center;gap:8px;width:100%}
+  .top a,.top button{font-size:11px;padding:5px 12px}
+  .log-wrap{padding:8px 10px 30px;max-width:100%}
+  .log-line{font-size:11px;line-height:1.7;padding:2px 6px}
+  .empty{padding:60px 16px;font-size:13px}
+}
+</style>
+<script>
+var auto = true;
+function toggleAuto(){auto = document.getElementById('auto').checked}
+function clearLog(){
+  if(!confirm('确定要清空扫描日志吗？此操作不可恢复。')) return;
+  var btn = document.querySelector('.clear-log');
+  btn.disabled = true; btn.textContent = '清空中...';
+  fetch('/ipscan/api/clear_log', {method:'POST'})
+    .then(function(r){return r.json()})
+    .then(function(d){
+      if(d.ok){ location.reload(); }
+      else { alert('清空失败：' + (d.error || '未知错误')); btn.disabled=false; btn.textContent='清空日志'; }
+    })
+    .catch(function(e){ alert('请求失败：' + e); btn.disabled=false; btn.textContent='清空日志'; });
+}
+function triggerScan(){
+  var btn = document.getElementById('scanNowBtn');
+  if(btn.disabled) return;
+  btn.disabled = true; btn.textContent = '⏳ 触发中...';
+  fetch('/ipscan/api/trigger_scan', {method:'POST'})
+    .then(function(r){return r.json()})
+    .then(function(d){
+      if(d.ok){
+        btn.textContent = '✅ 已触发';
+        setTimeout(function(){ btn.disabled = false; btn.textContent = '🔄 立即扫描'; }, 3000);
+        // 自动开始刷新日志
+        if(!document.getElementById('auto').checked) {
+          document.getElementById('auto').checked = true;
+          toggleAuto();
+        }
+      } else {
+        alert('触发失败：' + (d.error || '未知错误'));
+        btn.disabled = false; btn.textContent = '🔄 立即扫描';
+      }
+    })
+    .catch(function(e){
+      alert('请求失败：' + e);
+      btn.disabled = false; btn.textContent = '🔄 立即扫描';
+    });
+}
+setInterval(function(){if(auto) location.reload()}, 5000);
+window.scrollTo(0, document.body.scrollHeight);
+</script>
+'''
+
+IDS_HTML = r'''
+<div class="ct" style="max-width:860px;margin:0 auto;padding:16px 12px 40px">
+<a class="back" href="/ipscan/panel" style="display:inline-flex;margin-bottom:14px;font-size:13px;color:var(--accent);text-decoration:none">← 返回面板</a>
+<h1 style="font-size:18px;text-align:center;margin-bottom:6px;color:var(--text)">整套 ID <span style="color:var(--accent)">{{ group }}</span></h1>
+<p class="sub" style="text-align:center;font-size:12px;color:var(--dim);margin-bottom:16px">把文件中的 ip:prot 替换为当前代理地址</p>
+
+{% if error %}
+<p class="error" style="color:var(--danger);font-size:13px;text-align:center;padding:30px">{{ error }}</p>
+{% else %}
+<div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:14px">
+<div class="actions" style="display:flex;gap:10px;justify-content:flex-end;margin-bottom:12px">
+  <span class="count" style="font-size:12px;color:var(--dim);margin-right:auto">共 {{ lines|length }} 条</span>
+  <button class="btn btn-primary" onclick="copyAll()" style="font-size:12px;padding:6px 14px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer">复制全部</button>
+</div>
+<pre id="content" style="font-family:'Consolas',monospace;font-size:12px;line-height:1.8;white-space:pre-wrap;word-break:break-all;color:var(--text)">{% for line in lines %}<div class="line" style="display:flex;gap:10px;align-items:flex-start;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.04)"><span class="line-num" style="color:var(--dim);font-size:11px;min-width:30px;text-align:right;padding-top:1px;flex-shrink:0">{{ loop.index }}</span><span class="line-content" style="flex:1">{{ line }}</span></div>{% endfor %}</pre>
+</div>
+{% endif %}
+</div>
+<div class="toast" id="toast" style="position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:var(--accent2);color:#fff;padding:10px 24px;border-radius:20px;font-size:13px;z-index:999;opacity:0;transition:opacity .3s;pointer-events:none">已复制</div>
+<script>
+function copyAll(){
+  var text = '';
+  document.querySelectorAll('#content .line-content').forEach(function(el){ text += el.textContent + '\n'; });
+  if (navigator.clipboard){ navigator.clipboard.writeText(text.trim()).then(showToast); }
+  else { var ta=document.createElement('textarea'); ta.value=text.trim(); document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); showToast(); }
+}
+function showToast(){ var t=document.getElementById('toast'); t.classList.add('show'); t.style.opacity=1; setTimeout(function(){t.style.opacity=0;},2000); }
+</script>
+'''
+
+PANEL_HTML = r'''
+<div class="ct" style="max-width:760px;margin:0 auto;padding:16px 12px 40px">
+<h1 style="font-size:18px;text-align:center;margin-bottom:4px;color:var(--text)">IPTV <span style="color:var(--accent)">节点面板</span></h1>
+<p class="sub" style="text-align:center;font-size:12px;color:var(--dim);margin-bottom:16px">每个分组独立选择节点，同时生效</p>
+
+<div class="tabs">
+  <button class="tab active" data-tab="udp" onclick="switchTab('udp')">UDP 组播 <span class="cnt">({{ udp_nodes|length }})</span></button>
+  <button class="tab" data-tab="hls" onclick="switchTab('hls')">HLS 直播 <span class="cnt">({{ hls_nodes|length }})</span></button>
+</div>
+
+<div class="subtabs-wrap" id="subtabs-wrap" style="overflow-x:auto;white-space:nowrap;margin-bottom:12px">
+  <div class="subtabs" id="subtabs" style="display:inline-flex;gap:6px;padding:2px 0"></div>
+</div>
+
+<div class="bar-wrap" id="bar-wrap"></div>
+
+<div class="speed-bar" id="speed-bar" style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+  <button class="speed-all" id="speed-all-btn" onclick="speedTestAll()" style="padding:6px 16px;border-radius:6px;border:1px solid var(--accent);background:transparent;color:var(--accent);font-size:12px;cursor:pointer">⚡ 一键测速</button>
+  <span class="speed-hint" id="speed-hint" style="font-size:11px;color:var(--dim)">点击测试当前分组节点延迟</span>
+</div>
+
+<div id="list"></div>
+
+<p class="tip" style="text-align:center;font-size:12px;color:var(--dim);margin-top:24px;line-height:1.8">
+  每个分组独立选择节点 → 复制代理地址 → 粘贴到播放器<br>
+  <code id="url-hint" style="background:var(--card);padding:2px 8px;border-radius:4px;font-size:11px;word-break:break-all">http://{{ host }}/udp/分组名/239.77.0.1:5146  |  http://{{ host }}/hls/分组名/hls/2/index.m3u8</code>
+</p>
+</div>
+
+<div class="toast" id="toast" style="position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:var(--accent2);color:#fff;padding:10px 24px;border-radius:20px;font-size:13px;z-index:999;opacity:0;transition:opacity .3s;pointer-events:none"></div>
+
+<script>
+var udpNodes = {{ udp_nodes|tojson|safe }};
+var hlsNodes = {{ hls_nodes|tojson|safe }};
+var udpGroups = {{ udp_groups|tojson|safe }};
+var hlsGroups = {{ hls_groups|tojson|safe }};
+var selUdp = {{ sel_udp|tojson|safe }};
+var selHls = {{ sel_hls|tojson|safe }};
+var selInfoUdp = {{ sel_info_udp|tojson|safe }};
+var selInfoHls = {{ sel_info_hls|tojson|safe }};
+var host = '{{ host }}';
+var ct = 'udp';
+var subTab = 'all';
+
+var speedCache = {};
+var speedTesting = false;
+
+function $(id){return document.getElementById(id)}
+
+function nodesFor(tt){return tt==='udp'?udpNodes:hlsNodes}
+function groupsFor(tt){return tt==='udp'?udpGroups:hlsGroups}
+function selFor(tt){return tt==='udp'?selUdp:selHls}
+function selInfoFor(tt){return tt==='udp'?selInfoUdp:selInfoHls}
+
+function switchTab(t){
+  ct = t;
+  document.querySelectorAll('.tab').forEach(function(el,i){
+    el.classList.toggle('active', i===(t==='udp'?0:1));
+  });
+  subTab = 'all';
+  buildSubTabs();
+  renderAll();
+  var ns = getFilteredNodes();
+  var needTest = false;
+  for (var i=0;i<ns.length;i++){ if (!speedCache[ns[i].ip_port]){ needTest = true; break; } }
+  if (needTest){ setTimeout(function(){ speedTestAll(); }, 300); }
+}
+
+function buildSubTabs(){
+  var groups = groupsFor(ct);
+  var allNodes = nodesFor(ct);
+  var selObj = selFor(ct);
+  var h = '<button class="subtab active" onclick="switchSubTab(\'all\')">全部<span class="cnt2">(' + allNodes.length + ')</span></button>';
+  for (var i=0;i<groups.length;i++){
+    var g = groups[i];
+    var cnt = 0;
+    for (var j=0;j<allNodes.length;j++){ if (allNodes[j].name === g) cnt++; }
+    var cls = (subTab === g) ? ' active' : '';
+    if (selObj[g]) cls += ' has-sel';
+    h += '<button class="subtab'+cls+'" onclick="switchSubTab(\''+g.replace(/'/g,"\\'")+'\')">'+g+'<span class="cnt2">('+cnt+')</span></button>';
+  }
+  $('subtabs').innerHTML = h;
+}
+
+function switchSubTab(g){
+  subTab = g;
+  buildSubTabs();
+  renderAll();
+}
+
+function getFilteredNodes(){
+  var all = nodesFor(ct);
+  if (subTab === 'all') return all;
+  var filtered = [];
+  for (var i=0;i<all.length;i++){ if (all[i].name === subTab) filtered.push(all[i]); }
+  return filtered;
+}
+
+function pick(ipPort){
+  var ns = getFilteredNodes();
+  var node = null;
+  for (var i=0;i<ns.length;i++){ if (ns[i].ip_port === ipPort){ node = ns[i]; break; } }
+  if (!node) return;
+  var nodeId = ct==='udp' ? (node.multicast || '') : (node.path || '');
+  var group = node.name;
+  fetch('/ipscan/api/select?type='+ct+'&ip_port='+encodeURIComponent(node.ip_port)+'&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(group), {method:'POST'})
+    .then(function(r){return r.json()})
+    .then(function(data){
+      if (data.ok){
+        if (ct === 'udp') { selUdp[group] = node.ip_port; selInfoUdp[group] = {ip_port:node.ip_port, id:data.id, group:group}; }
+        else { selHls[group] = node.ip_port; selInfoHls[group] = {ip_port:node.ip_port, id:data.id, group:group}; }
+        buildSubTabs();
+        renderAll();
+        toast('已选择 [' + ct.toUpperCase() + '] ' + group + ' (' + node.ip_port + ')');
+      }
+    });
+}
+
+function clearGroup(group){
+  fetch('/ipscan/api/clear?type='+ct+'&group='+encodeURIComponent(group), {method:'POST'})
+    .then(function(r){return r.json()})
+    .then(function(data){
+      if (data.ok){
+        /* ★ 清除前若同分组有其它(非当前已选)测速有效节点,自动切换到最快的那一个 (UDP/HLS 通用,不直接清空) */
+        var best = null, bestLat = Infinity;
+        var allNodes = nodesFor(ct);
+        var curSel = selFor(ct)[group];
+        for (var i=0;i<allNodes.length;i++){
+          var n = allNodes[i];
+          if (n.name !== group) continue;
+          if (n.ip_port === curSel) continue;   /* 排除当前已选节点本身 */
+          var c = speedCache[n.ip_port];
+          if (!c || c.testing || c.latency < 0) continue;
+          if (c.latency < bestLat){ bestLat = c.latency; best = n; }
+        }
+        if (best){
+          var selObj = selFor(ct);
+          var infoObj = selInfoFor(ct);
+          selObj[group] = best.ip_port;
+          var nodeId = ct==='udp' ? (best.multicast || '239.77.0.1:5146') : (best.path || '');
+          infoObj[group] = {ip_port: best.ip_port, id: nodeId, group: group};
+          fetch('/ipscan/api/select?type='+ct+'&ip_port='+encodeURIComponent(best.ip_port)+
+                '&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(group), {method:'POST'})
+            .then(function(r2){return r2.json()}).then(function(d2){
+              if (d2.ok){
+                buildSubTabs(); renderAll();
+                toast('['+group+'] 已自动切换到 '+best.ip_port+' ('+bestLat+'ms)');
+              }
+            });
+          return;
+        }
+        /* 无备用:执行原清除逻辑 */
+        if (ct === 'udp'){ delete selUdp[group]; delete selInfoUdp[group]; }
+        else { delete selHls[group]; delete selInfoHls[group]; }
+        buildSubTabs();
+        renderAll();
+        toast('已清除 [' + ct.toUpperCase() + '] ' + group);
+      }
+    });
+}
+
+function copyUrlForGroup(group){
+  var info = selInfoFor(ct)[group];
+  var selObj = selFor(ct);
+  if (!selObj[group]){ toast('请先选择 ['+group+'] 节点'); return; }
+  var nodeId = (info && info.id) ? info.id : (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
+  var url = 'http://' + host + '/' + ct + '/' + group + '/' + nodeId;
+  cp(url);
+  toast('['+group+'] 代理地址已复制');
+}
+
+function renderAll(){
+  renderBars();
+  renderList();
+  $('url-hint').textContent = ct==='udp' ?
+    'http://' + host + '/udp/分组名/239.77.0.1:5146' :
+    'http://' + host + '/hls/分组名/hls/2/index.m3u8';
+}
+
+function renderBars(){
+  var selObj = selFor(ct);
+  var infoObj = selInfoFor(ct);
+  var groups = groupsFor(ct);
+  var h = '';
+  var hasAny = false;
+  for (var i=0;i<groups.length;i++){
+    var g = groups[i];
+    var ipPort = selObj[g];
+    if (!ipPort) continue;
+    hasAny = true;
+    var info = infoObj[g] || {};
+    var nodeId = info.id || (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
+    var url = 'http://' + host + '/' + ct + '/' + g + '/' + nodeId;
+    h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
+    h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px">';
+    h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
+    h += '<div class="gname" style="font-weight:600;color:var(--accent2);white-space:nowrap;font-size:13px">'+g+'</div>';
+    h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
+    h += '<div class="gbtns" style="display:flex;gap:6px;flex-shrink:0">';
+    h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">复制</button>';
+    h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer">清除</button>';
+    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+encodeURIComponent(g)))+'" target="_blank" style="font-size:11px;padding:4px 12px;border-radius:4px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none">整套ID</a>';
+    h += '</div></div>';
+    h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
+    h += '</div>';
+  }
+  if (!hasAny){
+    h = '<div class="bar-empty" style="text-align:center;padding:12px;color:var(--dim);font-size:12px;background:var(--card);border:1px dashed var(--border);border-radius:10px">尚未选择任何 ' + ct.toUpperCase() + ' 节点，点击下方节点卡片即可选择</div>';
+  }
+  $('bar-wrap').innerHTML = h;
+}
+
+function latencyClass(lat){
+  if (lat < 0) return 'none';
+  if (lat < 30) return 'fast';
+  if (lat < 100) return 'mid';
+  return 'slow';
+}
+
+function latencyHtml(ipPort){
+  var cached = speedCache[ipPort];
+  if (!cached) return '<span class="latency none" style="font-size:12px;font-weight:600;padding:4px 10px;border-radius:12px;flex-shrink:0;min-width:52px;text-align:center;background:rgba(106,106,122,.1);color:var(--dim)">--</span>';
+  if (cached.testing) return '<span class="latency testing" style="font-size:12px;font-weight:600;padding:4px 10px;border-radius:12px;flex-shrink:0;min-width:52px;text-align:center;background:rgba(32,165,58,.15);color:var(--accent);animation:pulse .8s infinite">测速中</span>';
+  var cls = latencyClass(cached.latency);
+  var bg = cls==='fast'?'rgba(32,165,58,.15)':cls==='mid'?'rgba(234,179,8,.15)':'rgba(239,68,68,.15)';
+  var col = cls==='fast'?'#20a53a':cls==='mid'?'#eab308':'#ef4444';
+  return '<span class="latency '+cls+'" style="font-size:12px;font-weight:600;padding:4px 10px;border-radius:12px;flex-shrink:0;min-width:52px;text-align:center;background:'+bg+';color:'+col+'">'+cached.text+'</span>';
+}
+
+function renderList(){
+  var ns = getFilteredNodes();
+  var selObj = selFor(ct);
+  var h = '';
+  if (!ns.length){
+    h = '<div class="empty" style="text-align:center;padding:40px;color:var(--dim);font-size:14px">暂无 ' + (subTab!=='all'?subTab:ct.toUpperCase()) + ' 节点</div>';
+  } else {
+    for (var i=0;i<ns.length;i++){
+      var n = ns[i];
+      var ngroup = n.name;
+      var isSel = selObj[ngroup] === n.ip_port;
+      h += '<div class="nc'+(isSel?' sel':'')+'" onclick="pick(\''+n.ip_port+'\')">';
+      h += '<div class="ni"><div class="name">'+n.name+'</div>';
+      h += '<div class="ip">'+n.ip_port+'</div>';
+      if (n.multicast) h += '<div class="extra">组播: '+n.multicast+'</div>';
+      if (n.path) h += '<div class="extra">路径: '+n.path+'</div>';
+      h += '</div>';
+      h += latencyHtml(n.ip_port);
+      h += '<button class="pick">'+(isSel?'已选':'选择')+'</button></div>';
+    }
+  }
+  $('list').innerHTML = h;
+}
+
+function speedTestAll(){
+  if (speedTesting) return;
+  speedTesting = true;
+  var btn = $('speed-all-btn');
+  var hint = $('speed-hint');
+  btn.style.opacity = '.6';
+  btn.textContent = '测速中...';
+  var ns = getFilteredNodes();
+  if (!ns.length){
+    speedTesting = false;
+    btn.style.opacity = '1';
+    btn.textContent = '⚡ 一键测速';
+    toast('暂无节点');
+    return;
+  }
+  var ipPorts = [];
+  for (var i=0;i<ns.length;i++){ speedCache[ns[i].ip_port] = {testing: true}; ipPorts.push(ns[i].ip_port); }
+  renderList();
+  hint.textContent = '0/' + ns.length;
+  fetch('/ipscan/api/speedtest_batch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ip_ports: ipPorts})
+  })
+  .then(function(r){return r.json()})
+  .then(function(data){
+    if (data.ok && data.results){
+      for (var i=0;i<data.results.length;i++){ var r = data.results[i]; speedCache[r.ip_port] = {latency: r.latency, text: r.text}; }
+    }
+    speedTesting = false;
+    btn.style.opacity = '1';
+    btn.textContent = '⚡ 重新测速';
+    hint.textContent = '全部完成，最快 ' + getFastest() + ' | 点击可重新测速';
+    renderList();
+    toast('测速完成 (' + ns.length + ' 个节点)');
+    /* ★ 自动切换（UDP/HLS 通用）：若已选节点测速失败,自动切到同分组最快有效节点 */
+    autoSelectFailed(ct);
+  })
+  .catch(function(){
+    speedTesting = false;
+    btn.style.opacity = '1';
+    btn.textContent = '⚡ 一键测速';
+    hint.textContent = '测速失败，请重试';
+    for (var i=0;i<ns.length;i++){ speedCache[ns[i].ip_port] = {latency: -1, text: '超时'}; }
+    renderList();
+    autoSelectFailed(ct);
+  });
+}
+
+/* ★ 失效自动切换（UDP/HLS 通用）:遍历某类型的已选节点,若测速超时/失败,自动切到同分组最快有效节点;
+   仅当分组内有其它有效节点时才切换;单节点分组或无其它有效节点则保持原选择(没得换) */
+function autoSelectFailed(tt){
+  var selObj = selFor(tt);
+  var infoObj = selInfoFor(tt);
+  var nodes = nodesFor(tt);
+  var groups = Object.keys(selObj);
+  for (var i=0;i<groups.length;i++){
+    let g = groups[i];
+    var curIp = selObj[g];
+    var c = speedCache[curIp];
+    if (c && c.testing) continue;          /* 正在测速中暂不判定 */
+    if (c && c.latency >= 0) continue;     /* 当前节点测速有效,不动 */
+    /* 当前节点失效 → 找同分组其它有效节点中速度最快的(不含当前节点本身) */
+    var allInGroup = [];
+    for (var j=0;j<nodes.length;j++){ if (nodes[j].name === g && nodes[j].ip_port !== curIp) allInGroup.push(nodes[j]); }
+    let best = null, bestLat = Infinity;
+    for (var k=0;k<allInGroup.length;k++){
+      var sc = speedCache[allInGroup[k].ip_port];
+      if (!sc || sc.testing || sc.latency < 0) continue;
+      if (sc.latency < bestLat){ bestLat = sc.latency; best = allInGroup[k]; }
+    }
+    if (best){
+      var nodeId = tt==='udp' ? (best.multicast || '') : (best.path || '');
+      selObj[g] = best.ip_port;
+      infoObj[g] = {ip_port: best.ip_port, id: nodeId, group: g};
+      fetch('/ipscan/api/select?type='+tt+'&ip_port='+encodeURIComponent(best.ip_port)+
+            '&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(g), {method:'POST'})
+        .then(function(r){return r.json()})
+        .then(function(data){
+          if (data.ok){
+            buildSubTabs();
+            renderAll();
+            toast('['+g+'] 原节点失效,已自动切换到 '+best.ip_port+' ('+bestLat+'ms)');
+          }
+        });
+    }
+    /* 无其它有效节点(单节点分组或同组全失效):不切换、不清除,保持原选择 */
+  }
+}
+
+function getFastest(){
+  var ns = getFilteredNodes();
+  var fastest = null;
+  for (var i=0;i<ns.length;i++){
+    var c = speedCache[ns[i].ip_port];
+    if (c && c.latency >= 0){ if (!fastest || c.latency < fastest.latency) fastest = c; }
+  }
+  return fastest ? fastest.text : '--';
+}
+
+function cp(text){
+  if (navigator.clipboard){ navigator.clipboard.writeText(text).catch(function(){fallbackCopy(text)}); }
+  else { fallbackCopy(text); }
+}
+function fallbackCopy(text){
+  var ta = document.createElement('textarea');
+  ta.value = text; ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta); ta.select();
+  document.execCommand('copy'); document.body.removeChild(ta);
+}
+function toast(msg){
+  var t = $('toast');
+  t.textContent = msg; t.style.opacity = 1;
+  clearTimeout(t._timer);
+  t._timer = setTimeout(function(){t.style.opacity=0;}, 2000);
+}
+buildSubTabs();
+renderAll();
+setTimeout(function(){ speedTestAll(); }, 500);
+</script>
+'''
+
+# ═══════════════════════════════════════════════════════
+#  后台扫描器集成
+# ═══════════════════════════════════════════════════════
+_scan_trigger = threading.Event()   # 手动触发扫描的事件标志
+_scan_lock = threading.Lock()       # 防止并发触发多次扫描
+_scanning_now = False               # 当前是否正在扫描
+
+def _run_single_scan():
+    """在独立线程中执行一轮扫描（供手动触发使用）"""
+    global _scanning_now
+    with _scan_lock:
+        if _scanning_now:
+            logger.info("[trigger] 扫描正在进行中，跳过重复触发")
+            return
+        _scanning_now = True
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        from scanner import scan_round
+        logger.info("[trigger] 🔧 手动触发扫描开始 | %s", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        loop.run_until_complete(scan_round(
+            config_file=CONFIG_FILE,
+            output_dir=DATA_DIR,
+            fail_count_file=os.path.join(DATA_DIR, 'fail_count.ini'),
+            history_ip_file=os.path.join(DATA_DIR, 'history_ip.txt'),
+            scan_interval=SCAN_INTERVAL,
+        ))
+        logger.info("[trigger] ✅ 手动触发扫描完成 | %s", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        loop.close()
+    except Exception as e:
+        logger.error("[trigger] 手动扫描异常: %s", e, exc_info=True)
+    finally:
+        with _scan_lock:
+            _scanning_now = False
+
+@bp.route('/api/trigger_scan', methods=['POST'])
+def api_trigger_scan():
+    """手动触发一次即时扫描（无需等待定时器）"""
+    if not ENABLE_SCANNER:
+        return jsonify(ok=False, error='扫描器已禁用 (ENABLE_SCANNER=0)'), 400
+    t = threading.Thread(target=_run_single_scan, daemon=True, name="manual-scan-"+str(int(time.time())))
+    t.start()
+    return jsonify(ok=True, msg='扫描已触发，请查看日志页面')
+
+def _run_scanner_loop():
+    """在独立线程中运行 asyncio 扫描循环"""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    scanner_logger = logging.getLogger("scanner")
+    scanner_logger.setLevel(logging.INFO)
+    if not scanner_logger.handlers:
+        fh = RotatingFileHandler(
+            SCANNER_LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=1,
+            encoding='utf-8'
+        )
+        fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        scanner_logger.addHandler(fh)
+
+    from scanner import main_loop as scanner_main_loop
+
+    scanner_config = CONFIG_FILE
+    output_dir = DATA_DIR
+
+    logger = logging.getLogger("scanner")
+    logger.info(f"扫描器启动 | config={scanner_config} | output_dir={output_dir}")
+
+    loop.run_until_complete(scanner_main_loop(
+        config_file=scanner_config,
+        output_dir=output_dir,
+        fail_count_file=os.path.join(output_dir, 'fail_count.ini'),
+        history_ip_file=os.path.join(output_dir, 'history_ip.txt'),
+        scan_interval=SCAN_INTERVAL,
+    ))
+
+
+# ═══════════════════════════════════════════════════════
+#  注册移植的四大工具（酒店IP筛选 / 组播IP筛选 / 酒店频道查询 / 代理检测）
+#  来源：ip_Sjzbm，详见 tools.py
+# ═══════════════════════════════════════════════════════
+
+
+# ═══════════════════════════════════════════════════════
+#  工具箱（原 tools.py 已合并：📺 酒店频道查询 IPTV）
+# ═══════════════════════════════════════════════════════
+progress_lock = threading.Lock()
+scan_progress = {"total": 0, "checked": 0, "valid": 0, "status": "idle", "phase": ""}
+# ═══════════════════════════════════════════════════════
+
+# ── 工具箱辅助：解析 IPTV 频道 TXT 接口 + SSRF 防护 ──
+def parse_txt_source(ip, port, text):
+    """解析 IPTV 频道 TXT 接口(live_interface.txt)为 [(name, url), ...]。
+    兼容常见格式：每行 `名称,URL` / `名称$URL` / `名称,URL#`；相对 URL 基于 http://ip:port 补全。"""
+    channels = []
+    if not text:
+        return channels
+    base = "http://%s:%s" % (ip, port) if port else "http://%s" % ip
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        line = line.rstrip('#').strip()
+        parts = re.split(r'[,\t$]', line, maxsplit=1)
+        if len(parts) < 2:
+            continue
+        name = parts[0].strip()
+        url = parts[1].strip()
+        if not url:
+            continue
+        if url.startswith('//'):
+            url = 'http:' + url
+        elif url.startswith('/'):
+            url = base + url
+        channels.append((name, url))
+    return channels
+
+
+def _is_dangerous_ip(ip_str):
+    """判断 IP 是否为回环/链路本地(含云元数据)/未指定地址"""
+    import ipaddress
+    ip = ipaddress.ip_address(ip_str)
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified
+
+
+def _host_is_blocked(host):
+    """SSRF 防护：拦截回环/链路本地/未指定地址。
+    注意：私有网段(10/8,172.16/12,192.168/16)允许访问，因为 IPTV 服务器通常就在内网。"""
+    import socket
+    if not host:
+        return True
+    host = host.strip().strip('[]')
+    try:
+        return _is_dangerous_ip(host)   # host 是 IP 字面量
+    except ValueError:
+        pass                            # 不是 IP，按域名处理
+    try:
+        infos = socket.getaddrinfo(host, None)
+        addrs = {i[4][0] for i in infos}
+    except Exception:
+        return False                    # 解析失败则放行（内网常无 DNS），避免误伤合法主机名
+    return any(_is_dangerous_ip(a) for a in addrs)
+
+
+# ═══════════════════════════════════════════════════════
+def http_get_json(url, timeout=10, headers=None):
+    if HAS_REQUESTS and http_requests is not None:
+        kw = {'timeout': timeout}
+        if headers: kw['headers'] = headers
+        resp = http_requests.get(url, **kw)
+        resp.raise_for_status()
+        return resp.json()
+    else:
+        code, text = http_get(url, timeout=timeout)
+        if code != 200 or text is None:
+            raise Exception('HTTP %s' % (code or '无响应'))
+        return json.loads(text)
+
+
+def http_get(url, timeout=8, encoding=None):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/120.0.0.0 Safari/537.36"
+    })
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        raw = resp.read()
+        if encoding is None:
+            charset = resp.headers.get_content_charset()
+            if charset:
+                try: return resp.status, raw.decode(charset)
+                except Exception: pass
+            for enc in ['utf-8', 'gb2312', 'gbk', 'gb18030', 'latin-1']:
+                try: return resp.status, raw.decode(enc)
+                except Exception: continue
+            return resp.status, raw.decode('utf-8', errors='replace')
+        else:
+            return resp.status, raw.decode(encoding, errors='replace')
+    except Exception as e:
+        return None, str(e)
+
+
+# ═══════════════════════════════════════════════════════
+#  IP 解析工具
+# ═══════════════════════════════════════════════════════
+def extract_ips(text):
+    pattern = re.compile(r'(?P<ip>(?:\d{1,3}\.){3}\d{1,3})\s*[:：]\s*(?P<port>\d{1,5})')
+    seen, results = set(), []
+    for m in pattern.finditer(text):
+        ip, port = m.group('ip'), int(m.group('port'))
+        if 1 <= port <= 65535:
+            key = f"{ip}:{port}"
+            if key not in seen:
+                seen.add(key); results.append((ip, port))
+    return results
+
+
+def parse_ip_ports(text):
+    text = text.replace('，', ',').replace('；', ',').replace(';', ',').replace('\r', '')
+    lines = text.split('\n')
+    pattern = re.compile(r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+)')
+    seen, result = set(), []
+    for line in lines:
+        for m in pattern.findall(line):
+            if m not in seen:
+                seen.add(m); result.append(m)
+    return result
+
+
+def is_valid_ip_port(ip_port):
+    parts = ip_port.rsplit(':', 1)
+    if len(parts) != 2: return False
+    ip, port = parts
+    segs = ip.split('.')
+    if len(segs) != 4: return False
+    if any(not s.isdigit() or int(s) < 0 or int(s) > 255 for s in segs): return False
+    if not port.isdigit(): return False
+    p = int(port)
+    return 1 <= p <= 65535
+
+
+def _strip_region(s):
+    """去除省/市/自治区等后缀，得到简短归属地，如 '广东省' -> '广东'"""
+    if not s:
+        return ''
+    s = str(s).strip()
+    return re.sub(r'(省|市|自治区|特别行政区|地区|壮族|回族|维吾尔)$', '', s)
+
+
+def _safe_json(text):
+    if not text:
+        return None
+    text = text.strip()
+    m = re.search(r'\{.*\}', text, re.S)   # 兼容 var x = {...} / BOM 前缀
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def lookup_ip_info(ip):
+    """根据 IP 查询归属地与运营商(中文)。返回 (location, isp)。
+    失败或内网/组播/保留地址返回 ('', '')。"""
+    if not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', ip or ''):
+        return '', ''
+    try:
+        segs = ip.split('.')
+        f, s = int(segs[0]), int(segs[1])
+        # 跳过内网/回环/组播/保留地址（这些地址查不到归属地）
+        if f in (10, 127, 0) or f >= 224 or (f == 192 and s == 168) or (f == 172 and 16 <= s <= 31):
+            return '', ''
+    except Exception:
+        pass
+    sources = [
+        'https://ip.useragentinfo.com/json?ip=' + ip,
+        'https://whois.pconline.com.cn/ipJson.jsp?ip=' + ip + '&json=true',
+        'https://ip-api.com/json/' + ip + '?lang=zh-CN&fields=status,regionName,city,isp',
+    ]
+    op_re = re.compile(r'(电信|联通|移动|铁通|广电|长城宽带|鹏博士|教育网|网通)')
+    for url in sources:
+        try:
+            code, text = http_get(url, timeout=6)
+            if not text:
+                continue
+            d = _safe_json(text)
+            if not d:
+                continue
+            loc = isp = ''
+            if 'useragentinfo' in url or 'pconline' in url:
+                prov = d.get('province') or d.get('pro') or ''
+                city = d.get('city') or ''
+                isp = d.get('isp') or ''
+                if not isp and d.get('addr'):
+                    am = op_re.search(str(d.get('addr')))
+                    if am:
+                        isp = am.group(1)
+                prov_s = _strip_region(prov)
+                city_s = _strip_region(city)
+                # 市与省同名或仅为「市辖区/县」时不再重复拼接
+                if not city_s or city_s == prov_s or city_s in ('市辖区', '县'):
+                    city_s = ''
+                loc = prov_s + city_s
+            else:
+                prov_s = _strip_region(d.get('regionName') or '')
+                city_s = _strip_region(d.get('city') or '')
+                loc = (prov_s + city_s) if (city_s and city_s != prov_s) else (prov_s or city_s)
+                isp = d.get('isp') or ''
+            if loc or isp:
+                return loc, isp
+        except Exception:
+            continue
+    return '', ''
+
+
+
+# ═══════════════════════════════════════════════════════
+#  注册路由 + 前端页面
+# ═══════════════════════════════════════════════════════
+
+
+
+# ── 工具箱首页 ──
+@bp.route('/tools')
+def tools_page():
+    server = request.args.get('server', '').strip()
+    if server and not re.match(r'^[\w.\-\[\]:]+$', server):
+        server = ''
+    body = render_template_string(TOOLS_HTML, autotab='', autoserver=server, hint='', host=request.host)
+    return render_template_string(LAYOUT, title='工具箱', nav=nav_bar('/ipscan/tools'), body=body, host=request.host)
+# ── 进度 API ──
+@bp.route('/api/progress')
+def api_progress():
+    with progress_lock: return jsonify(dict(scan_progress))
+
+# ── IP 归属地 + 运营商查询 API（用于自动命名任务）──
+@bp.route('/api/ip_info')
+def api_ip_info():
+    ip = (request.args.get('ip') or '').strip()
+    loc, isp = lookup_ip_info(ip)
+    name = (loc + isp).strip()
+    return jsonify({
+        'ok': bool(name),
+        'ip': ip,
+        'location': loc,
+        'isp': isp,
+        'name': name,
+    })
+
+# ── IPTV 频道查询 API ──
+@bp.route('/api/iptv/query')
+def api_iptv_query():
+    server = request.args.get('server', '').strip()
+    source_type = request.args.get('source_type', 'auto')
+    if not server:
+        return jsonify({'code': -1, 'msg': '缺少 server 参数'}), 400
+    if not re.match(r'^[\w.\-\[\]:]+$', server):
+        return jsonify({'code': -1, 'msg': '非法的 server 参数'}), 400
+    if not server.startswith('http://') and not server.startswith('https://'):
+        server = 'http://' + server
+    base = server.rstrip('/')
+    _m = re.match(r'https?://([^/:]+)(?::(\d+))?', base)
+    ip = _m.group(1) if _m else ''
+    port = _m.group(2) if (_m and _m.group(2)) else '80'
+    if _host_is_blocked(ip):
+        return jsonify({'code': -1, 'msg': '目标地址被禁止（本地/链路本地地址不可访问）'}), 403
+
+    def _to_relative(url):
+        u = str(url).strip()
+        if u.startswith(base): return u[len(base):]
+        hm = re.match(r'https?://[^/]+', u)
+        return u[hm.end():] if hm else u
+
+    errors = []
+    if source_type in ('auto', 'json'):
+        json_url = base + '/iptv/live/1000.json?key=txiptv'
+        try:
+            data = http_get_json(json_url, timeout=15, headers={'Accept': 'application/json'})
+            if data.get('code') != 0:
+                errors.append('JSON 接口返回异常(code=%s)' % data.get('code'))
+            else:
+                data['source'] = 'json'; return jsonify(data)
+        except Exception as e:
+            errors.append('JSON 接口错误: %s' % str(e))
+
+    if source_type in ('auto', 'txt'):
+        txt_url = base + '/ZHGXTV/Public/json/live_interface.txt'
+        try:
+            code, text = http_get(txt_url, timeout=10)
+            if code != 200 or text is None or len(text) < 100:
+                errors.append('TXT 接口请求失败(%s)' % (code or '空'))
+            else:
+                channels = parse_txt_source(ip, port, text)
+                if not channels: errors.append('TXT 接口未解析到任何频道')
+                else:
+                    data = [{'num': i+1, 'name': n, 'typename': '', 'url': _to_relative(u)}
+                            for i, (n, u) in enumerate(channels)]
+                    return jsonify({'code': 0, 'count': len(data), 'data': data, 'source': 'txt'})
+        except Exception as e:
+            errors.append('TXT 接口错误: %s' % str(e))
+
+    return jsonify({'code': -1, 'msg': '两个数据源接口均未能获取频道列表：' + '；'.join(errors),
+                    'count': 0, 'data': []}), 502
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  TOOLS_HTML — 四大工具前端（对标原版 ip_Sjzbm UI）
+# ═══════════════════════════════════════════════════════════════════════════════
+# ── 组播 ID 文件夹管理 API（工具箱「组播ID管理」TAB）──
+
+def _safe_m3u_path(name):
+    """校验文件名安全性，返回绝对路径；非法返回 None。仅允许 M3U_DIR 下的 .txt 文件。"""
+    if not name:
+        return None
+    base = os.path.basename(name)
+    if not base or base in ('.', '..'):
+        return None
+    if '/' in name or '\\' in name or not base.lower().endswith('.txt'):
+        return None
+    p = os.path.abspath(os.path.join(M3U_DIR, base))
+    m3u_root = os.path.abspath(M3U_DIR)
+    if p != m3u_root and not p.startswith(m3u_root + os.sep):
+        return None
+    return p
+
+
+@bp.route('/api/multicast_ids')
+def api_multicast_ids():
+    try:
+        items = []
+        for fn in sorted(os.listdir(M3U_DIR)):
+            fp = os.path.join(M3U_DIR, fn)
+            if os.path.isfile(fp) and fn.lower().endswith('.txt'):
+                try:
+                    lines = sum(1 for _ in open(fp, encoding='utf-8', errors='ignore'))
+                except Exception:
+                    lines = 0
+                items.append({
+                    'name': fn,
+                    'lines': lines,
+                    'size': os.path.getsize(fp),
+                    'mtime': int(os.path.getmtime(fp)),
+                })
+        return jsonify(ok=True, files=items)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 500
+
+
+@bp.route('/api/multicast_id', methods=['GET', 'DELETE'])
+def api_multicast_id_file():
+    name = request.args.get('name', '').strip()
+    fp = _safe_m3u_path(name)
+    if not fp:
+        return jsonify(ok=False, error='非法的文件名'), 400
+    if request.method == 'GET':
+        if not os.path.exists(fp):
+            return jsonify(ok=False, error='文件不存在'), 404
+        try:
+            with open(fp, encoding='utf-8') as f:
+                content = f.read()
+            return jsonify(ok=True, name=name, content=content)
+        except Exception as e:
+            return jsonify(ok=False, error=str(e)), 500
+    if not os.path.exists(fp):
+        return jsonify(ok=False, error='文件不存在'), 404
+    try:
+        os.remove(fp)
+        return jsonify(ok=True, msg='已删除 ' + name)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 500
+
+
+@bp.route('/api/multicast_id', methods=['POST'])
+def api_multicast_id_save():
+    data = request.get_json(silent=True) or {}
+    name = (data.get('name') or '').strip()
+    content = data.get('content', '')
+    if content is None:
+        content = ''
+    fp = _safe_m3u_path(name)
+    if not fp:
+        return jsonify(ok=False, error='非法的文件名（仅支持 .txt）'), 400
+    try:
+        with open(fp, 'w', encoding='utf-8') as f:
+            f.write(str(content))
+        return jsonify(ok=True, msg='已保存 ' + name, name=name)
+    except Exception as e:
+        return jsonify(ok=False, error=str(e)), 500
+
+TOOLS_HTML = r'''
+<div style="padding:20px 24px;max-width:1200px;margin:0 auto;font-family:-apple-system,'Microsoft YaHei',sans-serif">
+
+
+<style>
+.tb-tab{padding:10px 22px;border:none;border-radius:10px;background:var(--card);color:var(--dim);
+  font-size:13px;font-weight:600;cursor:pointer;transition:all .2s;border:1px solid var(--border)}
+.tb-tab:hover{background:#1a1a2e;color:var(--text);transform:translateY(-1px)}
+.tb-tab.active{background:linear-gradient(135deg,#20a53a,#1a8a30);color:#fff;border-color:transparent;
+  box-shadow:0 4px 15px rgba(32,165,58,.35)}
+
+.tb-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:16px;
+  box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.tb-title{font-size:14px;font-weight:700;color:var(--text);margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.tb-input{width:100%;min-height:110px;background:#fff;color:var(--text);border:1px solid var(--border);
+  border-radius:10px;padding:12px 14px;font-family:'JetBrains Mono','Consolas',monospace;font-size:12.5px;
+  resize:vertical;outline:none;transition:border-color .2s}
+.tb-input:focus{border-color:#20a53a;box-shadow:0 0 0 3px rgba(32,165,58,.15)}
+.tb-input-sm{min-height:38px;padding:10px 14px}
+
+.tb-btn{display:inline-flex;align-items:center;gap:6px;padding:9px 18px;border:none;border-radius:9px;
+  font-size:13px;font-weight:600;cursor:pointer;transition:all .2s}
+.tb-btn:disabled{opacity:.45;cursor:not-allowed}
+.tb-btn-primary{background:linear-gradient(135deg,#20a53a,#1a8a30);color:#fff}
+.tb-btn-primary:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 4px 12px rgba(32,165,58,.35)}
+.tb-btn-success{background:linear-gradient(135deg,#059669,#1a8a30);color:#fff}
+.tb-btn-success:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 4px 12px rgba(5,150,105,.35)}
+.tb-btn-outline{background:transparent;color:var(--dim);border:1px solid var(--border)}
+.tb-btn-outline:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.tb-btn-sm{padding:7px 14px;font-size:12px}
+.tb-btn-green{background:linear-gradient(135deg,#059669,#1a8a30);color:#fff}
+.tb-btn-green:hover:not(:disabled){transform:translateY(-1px)}
+
+.tb-stats{display:flex;gap:12px;margin-top:16px;flex-wrap:wrap}
+.tb-stat{flex:1;min-width:100px;background:#fff;border:1px solid var(--border);border-radius:11px;
+  padding:14px;text-align:center}
+.tb-stat-val{font-size:24px;font-weight:800;line-height:1.2}
+.tb-stat-val.c-blue{color:#60a5fa}.tb-stat-val.c-green{color:#34d399}
+.tb-stat-val.c-orange{color:#fbbf24}.tb-stat-val.c-purple{color:#888}
+.tb-stat-lbl{font-size:11px;color:var(--dim);margin-top:4px}
+
+.tb-progress{height:8px;background:#fff;border-radius:6px;overflow:hidden;margin-top:12px;border:1px solid var(--border)}
+.tb-progress-bar{height:100%;width:0%;background:linear-gradient(90deg,#20a53a,#1a8a30,#888);
+  background-size:200% 100%;animation:shimmer 2s infinite linear;transition:width .3s}
+@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+.tb-progress-text{font-size:12px;color:var(--dim);margin-top:6px;text-align:center}
+
+/* 表格 */
+.tb-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.tb-table th{padding:9px 10px;text-align:left;font-weight:700;color:var(--dim);
+  border-bottom:2px solid var(--border);font-size:11.5px;text-transform:uppercase;letter-spacing:.5px}
+.tb-table td{padding:9px 10px;border-bottom:1px solid var(--border);color:var(--text)}
+.tb-table tr:hover td{background:rgba(32,165,58,.04)}
+
+/* 标签 */
+.tag-ok{display:inline-block;padding:2px 10px;border-radius:6px;font-size:11px;font-weight:600;
+  background:rgba(52,211,153,.12);color:#34d399;border:1px solid rgba(52,211,153,.25)}
+.tag-fail{display:inline-block;padding:2px 10px;border-radius:6px;font-size:11px;font-weight:600;
+  background:rgba(248,113,113,.12);color:#f87171;border:1px solid rgba(248,113,113,.25)}
+
+/* 操作按钮 */
+.btn-play{padding:4px 12px;border-radius:7px;border:1px solid rgba(32,165,58,.4);
+  background:rgba(32,165,58,.08);color:#20a53a;cursor:pointer;font-size:11.5px;font-weight:600;
+  transition:all .15s}
+.btn-play:hover{background:rgba(32,165,58,.18);transform:scale(1.05)}
+.btn-copy{padding:4px 10px;border-radius:7px;border:1px solid var(--border);
+  background:transparent;color:var(--dim);cursor:pointer;font-size:11.5px;transition:all .15s}
+.btn-copy:hover{border-color:var(--accent);color:var(--accent)}
+
+/* Toast */
+#toastBox{position:fixed;top:20px;right:20px;z-index:9999;pointer-events:none}
+.toast{padding:10px 20px;border-radius:10px;font-size:13px;font-weight:500;
+  margin-bottom:8px;opacity:0;transform:translateX(30px);transition:all .3s;pointer-events:auto;
+  box-shadow:0 4px 20px rgba(0,0,0,.3);max-width:360px}
+.toast.show{opacity:1;transform:translateX(0)}
+.toast-ok{background:linear-gradient(135deg,#059669,#1a8a30);color:#fff}
+.toast-err{background:linear-gradient(135deg,#dc2626,#ef4444);color:#fff}
+.toast-info{background:linear-gradient(135deg,#20a53a,#3b82f6);color:#fff}
+
+/* 可展开行 */
+.server-header{cursor:pointer;display:flex;align-items:center;gap:10px;padding:10px 14px;
+  background:rgba(32,165,58,.06);border:1px solid rgba(32,165,58,.15);border-radius:9px;
+  margin-bottom:6px;transition:all .15s;font-size:13px;font-weight:600;color:var(--text)}
+.server-header:hover{background:rgba(32,165,58,.1);border-color:rgba(32,165,58,.3)}
+.server-header .arrow{transition:transform .2s;font-size:11px;color:var(--dim)}
+.server-header.open .arrow{transform:rotate(90deg)}
+.server-channels{display:none;padding:8px 0 8px 18px}
+.server-header.open + .server-channels{display:block}
+.ch-row{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:7px;
+  transition:background .15s;font-size:12.5px}
+.ch-row:hover{background:rgba(255,255,255,.03)}
+.ch-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.ch-speed{min-width:58px;text-align:right;font-weight:700;font-size:12px}
+.ch-url{color:var(--dim);font-family:monospace;font-size:11px;max-width:38%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Select */
+.tb-select{padding:9px 14px;border-radius:9px;background:#fff;color:var(--text);
+  border:1px solid var(--border);outline:none;font-size:13px;cursor:pointer;min-width:120px}
+.tb-select:focus{border-color:#20a53a}
+
+/* Empty state */
+.empty-state{text-align:center;padding:40px 20px;color:var(--dim)}
+.empty-state .icon-lg{font-size:48px;margin-bottom:12px}
+
+@media(max-width:720px){
+  .tb-stats{flex-direction:column }
+  .tb-stat{min-width:auto }
+  .tb-table{font-size:11.5px }
+  .tb-table th,.tb-table td{padding:7px 6px }
+}
+</style>
+
+<!-- Toast 容器 -->
+<div id="toastBox"></div>
+<!-- Tab 按钮栏 -->
+<div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
+  <button id="tabBtnIptv" class="tb-tab active" onclick="switchTab('iptv')">📺 频道查询</button>
+  <button id="tabBtnM3u" class="tb-tab" onclick="switchTab('m3u')">📁 组播ID管理</button>
+</div>
+
+
+
+<!-- 📺 Tab3: 酒店频道查询 (IPTV)                     -->
+<!-- ════════════════════════════════════════════════ -->
+<div id="tabIptv" class="tb-pane" style="display:block">
+  <p id="iptvHint" style="font-size:12px;color:#fbbf24;margin:0 0 14px;padding:10px 14px;
+background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.25);border-radius:9px;
+display:{{ 'block' if hint else 'none' }}">{{ hint }}</p>
+
+  <div class="tb-card">
+<div class="tb-title">📺 输入 IPTV 服务器地址</div>
+<div style="display:flex;gap:10px;align-items:stretch">
+  <input id="iptvServer" style="flex:1;padding:13px 16px;background:#fff;color:var(--text);
+    border:2px solid var(--border);border-radius:10px;font-size:14px;font-family:'JetBrains Mono',Consolas,monospace;
+    outline:none;transition:border-color .2s"
+    onfocus="this.style.borderColor='#20a53a'" onblur="this.style.borderColor='var(--border)'"
+    placeholder="例如: 183.2.73.7:9901" onkeydown="if(event.key==='Enter')iptvQuery()">
+  <button class="tb-btn tb-btn-primary" style="padding:13px 24px;font-size:14px" onclick="iptvQuery()">🔍 查询</button>
+</div>
+<div id="iptvStatusBar" style="display:none;margin-top:12px;font-size:12.5px;color:var(--dim);gap:8px;align-items:center">
+  <span id="iptvStatusBadge"></span>
+  <span id="iptvChannelCount"></span>
+</div>
+<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
+  <button class="tb-btn tb-btn-outline tb-btn-sm" onclick="iptvExport('m3u')">🎵 导出 M3U</button>
+  <button class="tb-btn tb-btn-outline tb-btn-sm" onclick="iptvExport('txt')">📄 导出 TXT</button>
+  <button class="tb-btn tb-btn-outline tb-btn-sm" onclick="iptvCopyAll()">📋 复制全部</button>
+  <span style="margin-left:auto;font-size:12px;color:var(--dim);display:flex;align-items:center;gap:5px">
+    播放器:
+    <select id="iptvPlayerSel" style="padding:4px 8px;border-radius:7px;font-size:11.5px;
+      background:var(--card);color:var(--text);border:1px solid var(--border);outline:none">
+      <option value="potplayer">PotPlayer</option>
+      <option value="vlc">VLC</option>
+      <option value="mpv">MPV</option>
+    </select>
+  </span>
+</div>
+  </div>
+
+  <div id="iptvList" style="margin-top:16px"></div>
+</div>
+<!-- 📁 Tab: 组播ID管理 -->
+<div id="tabM3u" class="tb-pane" style="display:none">
+  <div class="tb-card">
+    <div class="tb-title" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <span>📁 组播ID 文档管理</span>
+      <button class="tb-btn tb-btn-primary tb-btn-sm" onclick="newM3u()">➕ 新建文档</button>
+    </div>
+    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">目录：<code>组播ID/</code> · 每行格式：<code>频道名,http://...</code></p>
+    <div id="m3uList"></div>
+  </div>
+</div>
+
+<!-- 组播ID 编辑弹窗 -->
+<div id="m3uModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;align-items:center;justify-content:center;padding:16px">
+  <div style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;width:100%;max-width:640px;max-height:90vh;overflow-y:auto">
+    <h3 id="m3uModalTitle" style="font-size:17px;color:var(--text);margin-bottom:16px">新建文档</h3>
+    <label class="fld" style="display:block;font-size:13px;color:var(--dim);margin-bottom:6px">文件名（.txt）</label>
+    <input id="m3uName" style="width:100%;padding:10px 14px;background:#fff;color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;margin-bottom:14px;outline:none" placeholder="例如：北京联通.txt">
+    <label class="fld" style="display:block;font-size:13px;color:var(--dim);margin-bottom:6px">内容</label>
+    <textarea id="m3uContent" class="tb-input" style="min-height:300px"></textarea>
+    <div style="display:flex;gap:10px;margin-top:16px;justify-content:flex-end">
+      <button class="tb-btn tb-btn-outline" onclick="closeM3u()">取消</button>
+      <button class="tb-btn tb-btn-primary" onclick="saveM3u()">💾 保存</button>
+    </div>
+  </div>
+</div>
+
+
+
+
+
+<!-- ═══════════════════════════════════════════════════════════════════════════════ -->
+<script>
+const AUTO_TAB = "{{ autotab }}";
+const AUTO_SERVER = "{{ autoserver }}";
+
+// ─── Tab 切换 ───
+function switchTab(name) {
+  document.querySelectorAll('.tb-pane').forEach(function(p){ p.style.display='none' });
+  document.querySelectorAll('.tb-tab').forEach(function(t){ t.classList.remove('active') });
+  var pane = document.getElementById('tab' + name.charAt(0).toUpperCase() + name.slice(1));
+  var btn = document.getElementById('tabBtn' + name.charAt(0).toUpperCase() + name.slice(1));
+  if(pane) pane.style.display = 'block';
+  if(btn) btn.classList.add('active');
+  if(name === 'm3u') loadM3uFiles();
+}
+
+// ─── Toast ───
+function toast(msg, type) {
+  type = type || 'info';
+  var box = document.getElementById('toastBox');
+  var el = document.createElement('div');
+  el.className = 'toast toast-' + type;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(function(){ el.classList.add('show'); }, 20);
+  setTimeout(function(){ el.classList.remove('show'); setTimeout(function(){ if(el.parentNode) el.parentNode.removeChild(el); }, 300); }, 3000);
+}
+
+function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function escAttr(s) { return String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// ─── 复制 ───
+function cp(text) {
+  if(navigator.clipboard) { navigator.clipboard.writeText(text).then(function(){ toast('已复制: ' + text.slice(0,40)); }); return; }
+  var ta = document.createElement('textarea'); ta.value = text; ta.style.position='fixed'; ta.style.opacity='0';
+  document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+  toast('已复制');
+}
+
+// ─── 外部播放器调用 ───
+function openInPlayer(url, name, forcePlayer) {
+  if(!url) { toast('该频道无播放地址', 'error'); return; }
+  var player = forcePlayer || (document.getElementById('iptvPlayerSel') ? document.getElementById('iptvPlayerSel').value : 'potplayer');
+  var cmd = '';
+  switch(player) {
+case 'potplayer': cmd = 'potplayer://' + url; break;
+case 'vlc': cmd = 'vlc://' + url; break;
+case 'mpv': cmd = 'mpv://' + url; break;
+default: cmd = 'potplayer://' + url;
+  }
+  // 用隐藏 iframe 触发协议
+  var iframe = document.createElement('iframe'); iframe.style.display='none';
+  iframe.src = cmd; document.body.appendChild(iframe);
+  var names = {potplayer:'PotPlayer', vlc:'VLC', mpv:'MPV'};
+  toast('▶ 正在用 ' + (names[player]||player) + ' 播放「' + (name||'') + '」', 'ok');
+  setTimeout(function(){ if(iframe.parentNode) iframe.parentNode.removeChild(iframe); }, 2500);
+}
+
+
+function downloadFile(content, mime, name) {
+  var blob = new Blob([content], {type: mime});
+  var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+}
+
+
+/* ═══════════════════════════════════════════════════════
+   📺 IPTV 频道查询
+   ═══════════════════════════════════════════════════════ */
+var iptvChannels = [];
+
+function fullUrl(server, u) {
+  if(!u) return '';
+  if(u.startsWith('http://') || u.startsWith('https://')) return u;
+  var base = 'http://' + server;
+  if(u.startsWith('/')) return base + u;
+  return base + '/' + u;
+}
+
+function iptvQuery() {
+  var server = document.getElementById('iptvServer').value.trim();
+  if(!server) { toast('请输入服务器地址', 'error'); return; }
+  document.getElementById('iptvStatusBadge').textContent = '⏳ 查询中...';
+  document.getElementById('iptvStatusBar').style.display = 'flex';
+  document.getElementById('iptvList').innerHTML = '';
+
+  var st = 'auto';
+  var url = '/ipscan/api/iptv/query?server=' + encodeURIComponent(server);
+  if(st !== 'auto') url += '&source_type=' + st;
+
+  fetch(url).then(function(r){
+if(!r.ok) throw new Error('HTTP ' + r.status);
+var ct = r.headers.get('content-type') || '';
+if(ct.indexOf('json') === -1) throw new Error('非 JSON 响应');
+return r.json();
+  }).then(function(d){
+if(d.code !== 0 && d.code !== undefined) {
+  document.getElementById('iptvList').innerHTML = '<div class="empty-state"><div class="icon-lg">😿</div><p>' + esc(d.msg || '查询失败') + '</p></div>';
+  document.getElementById('iptvStatusBadge').textContent = '❌ 查询失败';
+  return;
+}
+var chans = [];
+if(Array.isArray(d.data)) chans = d.data;
+else if(d.data && Array.isArray(d.data.data)) chans = d.data.data;
+iptvChannels = chans.filter(function(c){ return c && (c.name || c.url); }).map(function(c){
+  return {name: c.name || '', url: fullUrl(server, c.url || ''), typename: c.typename || '', num: c.num || 0};
+});
+
+document.getElementById('iptvChannelCount').textContent = '共 ' + iptvChannels.length + ' 个频道（来源: ' + (d.source || '?') + '）';
+document.getElementById('iptvStatusBadge').textContent = '✅ 查询完成';
+renderIptvGrid(iptvChannels);
+  }).catch(function(e){
+document.getElementById('iptvList').innerHTML = '<div class="empty-state"><div class="icon-lg">😿</div><p>请求出错: ' + esc(e.message) + '</p></div>';
+document.getElementById('iptvStatusBadge').textContent = '❌ 请求出错';
+  });
+}
+
+function renderIptvGrid(chans) {
+  var grid = document.getElementById('iptvList');
+  if(!chans.length) {
+grid.innerHTML = '<div class="empty-state"><div class="icon-lg">📺</div><p>暂无频道</p></div>'; return;
+  }
+  var html = '<div class="tb-card"><div class="tb-title" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>📋 频道列表 (' + chans.length + ')</span></div>';
+  html += '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>#</th><th>名称</th><th>速度</th><th>地址</th><th>操作</th></tr></thead><tbody>';
+  chans.forEach(function(c, i) {
+var ms = c.speed_ms || 0;
+var safeUrl = escAttr(c.url);
+html += '<tr>';
+html += '<td style="color:var(--dim)">' + (c.num || i+1) + '</td>';
+html += '<td style="font-weight:600">' + esc(c.name) + '</td>';
+html += '<td style="color:var(--dim);font-weight:700">' + (ms ? ms+' ms' : '-') + '</td>';
+html += '<td style="font-family:monospace;font-size:11px;max-width:35%;overflow:hidden;text-overflow:ellipsis" title="' + safeUrl + '">' + esc(c.url) + '</td>';
+html += '<td>';
+if(c.url) {
+  html += '<button class="btn-play" onclick="openInPlayer(\'' + safeUrl + '\',\'' + escAttr(c.name) + '\')">▶</button> ';
+  html += '<button class="btn-copy" onclick="cp(\'' + safeUrl + '\')">📋</button>';
+}
+html += '</td></tr>';
+  });
+  html += '</tbody></table></div></div>';
+  grid.innerHTML = html;
+}
+
+function iptvExport(type) {
+  if(!iptvChannels.length) { toast('暂无频道', 'error'); return; }
+  var content = '', mime = '', name = '';
+  if(type === 'm3u') {
+content = '#EXTM3U\n' + iptvChannels.map(function(c){ return '#EXTINF:-1,' + c.name + '\n' + c.url; }).join('\n');
+mime = 'audio/x-mpegurl'; name = 'channels.m3u';
+  } else {
+content = iptvChannels.map(function(c){ return c.name + ',' + c.url; }).join('\n');
+mime = 'text/plain'; name = 'channels.txt';
+  }
+  downloadFile(content, mime, name);
+  toast('已导出 ' + name, 'ok');
+}
+
+// ─── 组播ID 管理 ───
+function loadM3uFiles() {
+  var box = document.getElementById('m3uList');
+  if(!box) return;
+  box.innerHTML = '<div class="empty-state"><div class="icon-lg">⏳</div><p>加载中...</p></div>';
+  fetch('/ipscan/api/multicast_ids').then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(d.error||'加载失败')+'</p></div>'; return; }
+    if(!d.files.length){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">📂</div><p>暂无文档，点击右上角「新建文档」</p></div>'; return; }
+    var html = '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>文件名</th><th>行数</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>';
+    d.files.forEach(function(f){
+      var safe = escAttr(f.name);
+      var sz = f.size > 1024 ? (f.size/1024).toFixed(1)+' KB' : (f.size+' B');
+      var mt = new Date(f.mtime*1000).toLocaleString();
+      html += '<tr><td style="font-weight:600">'+esc(f.name)+'</td><td>'+f.lines+'</td><td>'+sz+'</td><td style="color:var(--dim)">'+esc(mt)+'</td><td>';
+      html += '<button class="btn-copy" data-name="'+safe+'" onclick="editM3u(this.dataset.name)">✏️ 编辑</button> ';
+      html += '<button class="btn-copy" data-name="'+safe+'" onclick="deleteM3u(this.dataset.name)">🗑️ 删除</button>';
+      html += '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+    box.innerHTML = html;
+  }).catch(function(e){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(e.message)+'</p></div>'; });
+}
+
+function newM3u() {
+  document.getElementById('m3uModalTitle').textContent = '新建文档';
+  document.getElementById('m3uName').value = '';
+  document.getElementById('m3uName').disabled = false;
+  document.getElementById('m3uContent').value = '';
+  document.getElementById('m3uModal').style.display = 'flex';
+  document.getElementById('m3uName').focus();
+}
+
+function editM3u(name) {
+  fetch('/ipscan/api/multicast_id?name=' + encodeURIComponent(name)).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ toast(d.error||'加载失败','error'); return; }
+    document.getElementById('m3uModalTitle').textContent = '编辑：' + name;
+    document.getElementById('m3uName').value = name;
+    document.getElementById('m3uName').disabled = true;
+    document.getElementById('m3uContent').value = d.content || '';
+    document.getElementById('m3uModal').style.display = 'flex';
+  }).catch(function(e){ toast(e.message,'error'); });
+}
+
+function closeM3u() { document.getElementById('m3uModal').style.display = 'none'; }
+
+function saveM3u() {
+  var name = document.getElementById('m3uName').value.trim();
+  var content = document.getElementById('m3uContent').value;
+  if(!name){ toast('请输入文件名','error'); return; }
+  if(!name.toLowerCase().endsWith('.txt')) name += '.txt';
+  fetch('/ipscan/api/multicast_id', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name: name, content: content})
+  }).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ toast(d.error||'保存失败','error'); return; }
+    toast(d.msg||'已保存','ok');
+    closeM3u();
+    loadM3uFiles();
+  }).catch(function(e){ toast(e.message,'error'); });
+}
+
+function deleteM3u(name) {
+  if(!confirm('确定删除「' + name + '」？此操作不可恢复。')) return;
+  fetch('/ipscan/api/multicast_id?name=' + encodeURIComponent(name), {method: 'DELETE'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ toast(d.error||'删除失败','error'); return; }
+    toast(d.msg||'已删除','ok');
+    loadM3uFiles();
+  }).catch(function(e){ toast(e.message,'error'); });
+}
+
+function iptvCopyAll() {
+  if(!iptvChannels.length) { toast('暂无频道', 'error'); return; }
+  cp(iptvChannels.map(function(c){ return c.name + ',' + c.url; }).join('\n'));
+  toast('已复制 ' + iptvChannels.length + ' 个频道', 'ok');
+}
+
+
+
+
+/* ═══════════════════════════════════════════════════════
+   自动初始化
+   ═══════════════════════════════════════════════════════ */
+(function(){
+  if(AUTO_SERVER) {
+var si = document.getElementById('iptvServer');
+if(si) { si.value = AUTO_SERVER; iptvQuery(); }
+  }
+})();
+</script>
+</div>
+'''
+
+
+
+
+# ═══════════════════════════════════════════════════════
+#  整合入口：初始化数据目录 / 种子组播ID / 默认配置 / 扫描线程 / CSRF 注入
+# ═══════════════════════════════════════════════════════
+def init_ipscan():
+    """首次启动准备 data/ipscan/：组播ID 种子、默认扫描任务配置。幂等。"""
+    os.makedirs(M3U_DIR, exist_ok=True)
+    if not os.listdir(M3U_DIR) and os.path.isdir(SEED_M3U_DIR):
+        for fn in sorted(os.listdir(SEED_M3U_DIR)):
+            if fn.endswith('.txt'):
+                shutil.copyfile(os.path.join(SEED_M3U_DIR, fn),
+                                os.path.join(M3U_DIR, fn))
+        logger.info('已播种组播ID文件到 %s', M3U_DIR)
+    if not os.path.exists(CONFIG_FILE):
+        try:
+            import scanner
+            scanner.create_default_config(CONFIG_FILE)
+        except Exception as e:
+            logger.warning('生成 ipscan 默认配置失败: %s', e)
+
+
+_scanner_started = False
+_scanner_start_lock = threading.Lock()
+
+
+def start_scanner():
+    """随 Quake360 启动扫描后台线程（ENABLE_SCANNER=0 可关）。只启动一次。"""
+    global _scanner_started
+    if not ENABLE_SCANNER:
+        logger.info('[ipscan] 扫描器已禁用 (ENABLE_SCANNER=0)')
+        return
+    with _scanner_start_lock:
+        if _scanner_started:
+            return
+        _scanner_started = True
+    t = threading.Thread(target=_run_scanner_loop, daemon=True, name='ipscan-scanner')
+    t.start()
+    logger.info('[ipscan] 后台扫描线程已启动（间隔 %s 分钟）', SCAN_INTERVAL // 60)
+
+
+@bp.after_request
+def _inject_csrf(resp):
+    """给 ipscan 页面注入 CSRF：fetch 自动带 X-CSRFToken 头，POST 表单自动补隐藏字段。
+
+    主应用 csrf_protect 对所有非安全方法统一校验；ipscan 内嵌页面没有逐个
+    写令牌，这里在响应层统一注入，与 Quake360 现有机制一致。"""
+    if resp.mimetype != 'text/html':
+        return resp
+    token = session.get('csrf_token')
+    if not token:
+        return resp
+    html = resp.get_data(as_text=True)
+    if '</body>' not in html:
+        return resp
+    script = (
+        '<script>(function(){var T=' + json.dumps(token) + ';'
+        'var of=window.fetch;window.fetch=function(u,o){o=o||{};'
+        'var m=(o.method||"GET").toUpperCase();'
+        'if(m!=="GET"&&m!=="HEAD"){o.headers=Object.assign({},o.headers,{"X-CSRFToken":T});}'
+        'return of(u,o);};'
+        'document.addEventListener("DOMContentLoaded",function(){'
+        'document.querySelectorAll("form").forEach(function(f){'
+        'if((f.method||"get").toLowerCase()==="post"&&!f.querySelector("input[name=csrf_token]")){'
+        'var i=document.createElement("input");i.type="hidden";i.name="csrf_token";i.value=T;'
+        'f.appendChild(i);}});});})();</script>'
+    )
+    resp.set_data(html.replace('</body>', script + '</body>', 1))
+    return resp
