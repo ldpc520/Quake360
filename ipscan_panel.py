@@ -528,27 +528,53 @@ def clear_log():
 # ═══════════════════════════════════════════════════════
 @bp.route('/ids/<group>')
 def group_ids(group):
-    """读取 组播ID/分组名.txt，把 ip:prot 替换为当前代理地址后展示"""
+    """整套 ID：按省份+运营商匹配组播ID列表，把 ip:prot 套成当前选中节点的 ip:port。
+
+    如分组「广东梅州电信」「广东汕尾电信」都套用 组播ID/广东电信.txt，
+    列表里的 http://ip:prot/udp/... 替换为 http://选中节点ip:port/udp/...
+    """
+    # 1) 找列表文件：精确同名优先，其次省份(前2字)+运营商(文件名后半)匹配
     file_path = os.path.join(M3U_DIR, f'{group}.txt')
-    if not os.path.exists(file_path):
+    matched = group if os.path.exists(file_path) else None
+    if not matched and os.path.isdir(M3U_DIR):
+        for fn in sorted(os.listdir(M3U_DIR)):
+            if not fn.endswith('.txt'):
+                continue
+            stem = fn[:-4]
+            if len(stem) >= 4 and group.startswith(stem[:2]) and stem[2:] in group:
+                matched = stem
+                file_path = os.path.join(M3U_DIR, fn)
+                break
+    if not matched:
         body = render_template_string(IDS_HTML,
-            group=group, lines=[], error='未找到该分组 ID 文件', host=request.host)
+            group=group, lines=[], error=f'未找到「{group}」对应的组播ID列表（按省份+运营商匹配，如广东梅州电信→广东电信.txt），请把列表放进 data/ipscan/组播ID/',
+            host=request.host)
         return render_template_string(LAYOUT, title=f'整套 ID - {group}',
                                       nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
 
-    proxy_prefix = f'http://{request.host}'
+    # 2) 当前选中节点 ip:port（没有选中则用该分组第一个节点）
+    ip_port = get_selected_group('udp', group)
+    if not ip_port:
+        udp_nodes, _ = collect_nodes()
+        node = next((n for n in udp_nodes if n['name'] == group), None)
+        ip_port = node['ip_port'] if node else None
+    if not ip_port:
+        body = render_template_string(IDS_HTML,
+            group=group, lines=[], error=f'分组「{group}」还没有可用节点，请先在节点面板选择一个节点',
+            host=request.host)
+        return render_template_string(LAYOUT, title=f'整套 ID - {group}',
+                                      nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+
     lines = []
     with open(file_path, encoding='utf-8') as f:
         for line in f:
             line = line.rstrip('\n')
             if not line.strip():
                 continue
-            new_line = re.sub(r'http://ip:prot/udp/', f'{proxy_prefix}/udp/{group}/', line)
-            new_line = new_line.replace('http://ip:prot/', f'{proxy_prefix}/')
-            lines.append(new_line)
+            lines.append(line.replace('ip:prot', ip_port).replace('ip:port', ip_port))
 
     body = render_template_string(IDS_HTML,
-        group=group, lines=lines, error='', host=request.host)
+        group=f'{group}（套用 {matched}.txt · {ip_port}）', lines=lines, error='', host=request.host)
     return render_template_string(LAYOUT, title=f'整套 ID - {group}',
                                   nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
 
@@ -876,7 +902,7 @@ main{min-height:calc(100vh - 52px)}
   font-weight:500;letter-spacing:.5px}
 .tabs .tab:hover{color:var(--text);background:rgba(32,165,58,.08)}
 .tabs .tab.active{background:linear-gradient(135deg,var(--accent) 0%,#1a8a30 100%);
-  color:#fff;font-weight:600;box-shadow:0 4px 14px rgba(32,165,58,.45)}
+  color:#fff !important;font-weight:600;box-shadow:0 4px 14px rgba(32,165,58,.45)}
 .tabs .tab .cnt{opacity:.75;font-size:12px;margin-left:3px;font-weight:400}
 .tabs .tab.active .cnt{opacity:.9}
 
@@ -888,11 +914,11 @@ main{min-height:calc(100vh - 52px)}
   font-weight:500}
 .subtab:hover{color:var(--text);border-color:#3a3a4a;background:#1f1f2a}
 .subtab.active{background:linear-gradient(135deg,var(--accent) 0%,#1a8a30 100%);
-  color:#fff;border-color:transparent;font-weight:600;box-shadow:0 2px 8px rgba(32,165,58,.35)}
+  color:#fff !important;border-color:transparent;font-weight:600;box-shadow:0 2px 8px rgba(32,165,58,.35)}
 .subtab.has-sel{border-color:#20a53a;color:#20a53a;background:rgba(32,165,58,.08)}
 .subtab.has-sel:hover{background:rgba(32,165,58,.15)}
 .subtab.has-sel.active{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);
-  color:#fff;border-color:transparent;box-shadow:0 2px 10px rgba(32,165,58,.4)}
+  color:#fff !important;border-color:transparent;box-shadow:0 2px 10px rgba(32,165,58,.4)}
 .subtab .cnt2{opacity:.75;margin-left:4px;font-weight:400}
 .subtab.active .cnt2,.subtab.has-sel.active .cnt2{opacity:.9}
 
@@ -920,7 +946,7 @@ main{min-height:calc(100vh - 52px)}
   border:1px solid var(--accent);background:transparent;color:var(--accent)}
 .nc:hover .pick{background:rgba(32,165,58,.15);transform:scale(1.05)}
 .nc.sel .pick{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);
-  color:#fff;border-color:transparent;font-weight:700;
+  color:#fff !important;border-color:transparent;font-weight:700;
   box-shadow:0 2px 10px rgba(32,165,58,.4);text-shadow:0 1px 2px rgba(0,0,0,.2)}
 .nc.sel:hover .pick{transform:scale(1.05);box-shadow:0 4px 14px rgba(32,165,58,.55)}
 [data-theme="light"] .nc{background:#fff;border-color:#e5e7eb}
