@@ -58,6 +58,14 @@
           </span>
           <small>关闭后只在「手动采集」时执行，不再定时耗 Quake API 积分。</small>
         </label>
+        <label class="field checkbox-field">
+          <span>采集后自动流水线</span>
+          <span class="switch-line">
+            <input type="checkbox" name="auto_pipeline" value="1" {% if settings.auto_pipeline %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>自动/手动采集后依次自动验证、断流检测、清理卡顿/断流，并把速度最快的前 10 个自动加入扫描任务；关闭则只采集。</small>
+        </label>
         <label class="field">
           <span>每日验证小时</span>
           <input type="text" name="validate_hours" value="{{ settings.validate_hours }}" placeholder="3 或 3,15" required>

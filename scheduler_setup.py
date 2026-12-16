@@ -25,8 +25,8 @@ def scrape_hours(times):
 
 def _scrape_job():
     try:
-        from tasks import TaskBusy, run_scrape
-        run_scrape()
+        from tasks import TaskBusy, run_scrape_pipeline
+        run_scrape_pipeline()
     except TaskBusy:
         logger.info('采集任务跳过：已有任务在运行')
     except Exception as e:

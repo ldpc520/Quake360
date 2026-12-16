@@ -103,6 +103,10 @@ scrape_times_per_day = 3
 ; 是否启用每天定时自动采集（关闭后只会在「手动采集」时执行，节省 Quake API 积分）
 auto_scrape = true
 
+; 采集后自动流水线：自动/手动采集后依次全量验证、断流检测、清理卡顿/断流，
+; 再把速度最快的前 10 个自动加入 IP扫描的扫描任务（关闭则只采集）
+auto_pipeline = true
+
 ; 每天对所有已存档 IP 拉流验证的时间点（小时 0-23，逗号分隔，可多个）
 validate_hours = 3
 
@@ -491,6 +495,7 @@ def save_structured_config(settings, region_rows):
         settings, 'scrape_times_per_day', '每天采集次数', 1, 24,
     )
     auto_scrape = bool(settings.get('auto_scrape'))
+    auto_pipeline = bool(settings.get('auto_pipeline'))
     validate_timeout = _parse_int_setting(
         settings, 'validate_timeout', '拉流验证超时', 1, 120,
     )
@@ -588,6 +593,7 @@ def save_structured_config(settings, region_rows):
         'token_url': get_token_url(load_config()),
         'scrape_times_per_day': str(scrape_times),
         'auto_scrape': 'true' if auto_scrape else 'false',
+        'auto_pipeline': 'true' if auto_pipeline else 'false',
         'validate_hours': validate_hours,
         'validate_timeout': str(validate_timeout),
         'measure_seconds': str(measure_seconds),

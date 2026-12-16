@@ -26,7 +26,7 @@ from db import (
     get_distinct_types, get_hotel_channels, delete_ip,
 )
 from tasks import (
-    TaskBusy, run_scrape, run_validate, archive_snapshot, run_stream_check,
+    TaskBusy, run_scrape, run_scrape_pipeline, run_validate, archive_snapshot, run_stream_check,
     run_cleanup,
 )
 from quake_scraper import get_user_info, _extract_quota_info, _clean_channel_name
@@ -349,6 +349,8 @@ def _config_context(cp=None):
         'scrape_times_per_day': cp.get('general', 'scrape_times_per_day', fallback='3'),
         'auto_scrape': cp.get('general', 'auto_scrape', fallback='true').strip().lower()
                       in ('1', 'true', 'yes', 'on', '是'),
+        'auto_pipeline': cp.get('general', 'auto_pipeline', fallback='true').strip().lower()
+                      in ('1', 'true', 'yes', 'on', '是'),
         'validate_hours': cp.get('general', 'validate_hours', fallback='3'),
         'validate_timeout': cp.get('general', 'validate_timeout', fallback='8'),
         'measure_seconds': cp.get('general', 'measure_seconds', fallback='30'),
@@ -394,6 +396,7 @@ def config():
             'measure_seconds': request.form.get('measure_seconds', ''),
             'slow_kbps': request.form.get('slow_kbps', ''),
             'auto_scrape': request.form.get('auto_scrape', ''),
+            'auto_pipeline': request.form.get('auto_pipeline', ''),
             'api_key': request.form.get('api_key', ''),
             'geo_field': request.form.get('geo_field', ''),
             'page_size': request.form.get('page_size', ''),
@@ -473,8 +476,10 @@ def action(name):
     def worker():
         try:
             if name == 'scrape':
-                n = run_scrape()
-                task_state['msg'] = f'采集完成，本次新增/更新有效地址 {len(n)} 条'
+                result = run_scrape_pipeline(
+                    progress=lambda m: task_state.__setitem__('msg', m))
+                task_state['msg'] = result.get('msg') or (
+                    f'采集完成，本次新增/更新有效地址 {result["scraped"]} 条')
             elif name == 'validate':
                 run_validate()
                 task_state['msg'] = '全量验证完成'

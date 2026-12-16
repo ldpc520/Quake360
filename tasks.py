@@ -103,8 +103,7 @@ def _check_quota_budget(quake, required_calls):
     return True, msg
 
 
-@_guarded
-def run_scrape():
+def _run_scrape():
     init_db()
     cleaned = delete_hotel_roots_without_channels()
     if cleaned:
@@ -289,8 +288,7 @@ def _resolve_validate_url(r):
     return r['play_url'], r['id']
 
 
-@_guarded
-def run_validate():
+def _run_validate():
     init_db()
     cp = load_config()
     timeout = cp.getint('general', 'validate_timeout', fallback=8)
@@ -340,8 +338,7 @@ def run_validate():
     archive_snapshot()
 
 
-@_guarded
-def run_stream_check():
+def _run_stream_check():
     """断流/卡顿检测：对首页当前地址列表中的有效地址持续拉流测速，标注 有效/断流/卡顿。
     酒店设备根记录改测其随机一条有效频道；不单独检测酒店频道明细，避免工作量膨胀。"""
     init_db()
@@ -386,14 +383,142 @@ def run_stream_check():
     return valid_n, broken_n, slow_n
 
 
-@_guarded
-def run_cleanup():
+def _run_cleanup():
     """清理：批量删除当前有效地址中的卡顿与断流（不影响每日失效删除逻辑）。"""
     init_db()
     n = delete_live_bad()
     archive_snapshot()
     logger.warning(f'[cleanup] 删除 {n} 条卡顿/断流地址')
     return n
+
+
+
+# 带互斥锁的公开入口（手动按钮/定时任务单步触发，行为不变）
+run_scrape = _guarded(_run_scrape)
+run_validate = _guarded(_run_validate)
+run_stream_check = _guarded(_run_stream_check)
+run_cleanup = _guarded(_run_cleanup)
+
+
+def _auto_pipeline_enabled():
+    cp = load_config()
+    return cp.get('general', 'auto_pipeline', fallback='true').strip().lower() in (
+        '1', 'true', 'yes', 'on', '是',
+    )
+
+
+def _import_top_fastest(limit=10):
+    """清理后取有效地址中延迟最快的前 limit 条导入扫描任务。
+
+    口径：status=valid 且 live_status 为 valid/未检测（与地址列表一致，
+    酒店只算根记录、用其有效频道地址导入）；speed_ms 升序，
+    空/0 排最后。返回 (新增, 跳过已存在, 失败)。
+    """
+    import ipscan_panel
+    rows = [r for r in get_stream_check_ips()
+            if r.get('live_status') in (None, '', 'valid')]
+    def _speed_key(r):
+        v = r.get('speed_ms')
+        return (1, 0) if not v else (0, v)
+    rows.sort(key=_speed_key)
+    imported = skipped = failed = 0
+    for row in rows[:limit]:
+        play_url = row['play_url']
+        if row.get('type') == '酒店' and not row.get('channel'):
+            channels = get_hotel_channels(row['ip'], row['port'], valid_only=True)
+            if not channels:
+                failed += 1
+                logger.warning(f'[pipeline] 酒店 {row["ip"]}:{row["port"]} 无有效频道，跳过导入')
+                continue
+            play_url = channels[0]['play_url']
+        name = ''.join(x for x in [row.get('geo') or row.get('region') or '',
+                                    row.get('isp') or ''] if x)
+        name = ''.join(name.split())
+        try:
+            ok, msg = ipscan_panel.import_task_from_play_url(play_url, name)
+        except Exception as e:
+            failed += 1
+            logger.exception(f'[pipeline] 导入 {play_url} 失败: {e}')
+            continue
+        if ok:
+            imported += 1
+        elif '已在扫描任务中' in msg:
+            skipped += 1
+        else:
+            failed += 1
+        logger.info(f'[pipeline] 导入最快地址 {play_url}：{msg}')
+    return imported, skipped, failed
+
+
+def _run_scrape_pipeline(progress=None):
+    """采集后自动流水线：采集→验证→断流检测→清理卡顿/断流→导入最快10个。
+
+    持全局任务锁一次，内部调用无锁版本避免自抢锁。开关
+    general.auto_pipeline 关闭时只采集（旧行为）。某步失败记录后
+    继续后续能做的步骤；采集无新增时跳过后续。返回结果 dict。
+    """
+    def _progress(msg):
+        logger.info(f'[pipeline] {msg}')
+        if progress:
+            try:
+                progress(msg)
+            except Exception:
+                pass
+
+    result = {'scraped': 0, 'cleaned': 0, 'imported': 0, 'skipped': 0,
+              'failed': 0, 'pipeline': _auto_pipeline_enabled(), 'errors': []}
+    _progress('采集中…')
+    scrape_done = False
+    try:
+        found = _run_scrape() or []
+        result['scraped'] = len(found)
+        scrape_done = True
+    except Exception as e:
+        result['errors'].append(f'采集失败: {e}')
+        logger.exception(f'[pipeline] 采集失败，继续后续步骤: {e}')
+
+    if not result['pipeline']:
+        _progress(f'采集完成，本次新增/更新有效地址 {result["scraped"]} 条（自动流水线已关闭）')
+        return result
+    if scrape_done and result['scraped'] == 0:
+        _progress('采集完成，无新增有效地址，跳过验证/检测/清理/导入')
+        return result
+
+    steps = [
+        ('全量验证中…', _run_validate, None),
+        ('断流检测中…', _run_stream_check, None),
+        ('清理卡顿/断流中…', _run_cleanup, 'cleaned'),
+    ]
+    for label, fn, key in steps:
+        _progress(label)
+        try:
+            out = fn()
+            if key:
+                result[key] = out or 0
+        except Exception as e:
+            result['errors'].append(f'{label}失败: {e}')
+            logger.exception(f'[pipeline] {label}失败，继续后续步骤: {e}')
+
+    _progress('导入最快 10 个到扫描任务中…')
+    try:
+        imported, skipped, failed = _import_top_fastest(10)
+        result.update(imported=imported, skipped=skipped, failed=failed)
+    except Exception as e:
+        result['errors'].append(f'导入失败: {e}')
+        logger.exception(f'[pipeline] 导入最快10个失败: {e}')
+
+    msg = (f'流水线完成：采集 {result["scraped"]} 条，清理卡顿/断流 {result["cleaned"]} 条，'
+           f'导入扫描任务新增 {result["imported"]} 个、跳过已存在 {result["skipped"]} 个')
+    if result['failed']:
+        msg += f'、失败 {result["failed"]} 个'
+    if result['errors']:
+        msg += '；' + '；'.join(result['errors'])
+    result['msg'] = msg
+    _progress(msg)
+    return result
+
+
+run_scrape_pipeline = _guarded(_run_scrape_pipeline)
 
 
 def archive_snapshot():
