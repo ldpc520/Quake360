@@ -512,6 +512,23 @@ def _safe_next(target):
     return target
 
 
+@app.route('/import_task/<int:id_>', methods=['POST'])
+def import_task(id_):
+    """把地址列表的一条完整播放地址导入 IP扫描的扫描任务。"""
+    row = next((r for r in get_all_ips() if r['id'] == id_), None)
+    if not row:
+        return jsonify({'ok': False, 'msg': '地址不存在'}), 404
+    play_url = row['play_url']
+    if row.get('type') == '酒店' and not row.get('channel'):
+        channels = get_hotel_channels(row['ip'], row['port'], valid_only=True)
+        if channels:
+            play_url = channels[0]['play_url']
+    name = ' '.join(x for x in [row.get('geo') or row.get('region') or '',
+                                 row.get('isp') or ''] if x).strip()
+    ok, msg = ipscan_panel.import_task_from_play_url(play_url, name)
+    return jsonify({'ok': ok, 'msg': msg})
+
+
 @app.route('/delete/<int:id_>', methods=['POST'])
 def delete_single(id_):
     """手动删除单条地址，删除后回到原列表页（保留筛选/排序/分页参数）。"""

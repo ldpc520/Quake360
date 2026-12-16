@@ -120,6 +120,7 @@
       <td class="action-cell">
         <button class="btn-icon" title="复制完整播放地址" data-url="{{ row.play_url }}" onclick="copyText(this.getAttribute('data-url'))">📋</button>
         <a class="btn-icon btn-icon-play" title="播放" href="potplayer://{{ row.play_url }}" target="_blank">▶</a>
+        <button class="btn-icon" title="导入到IP扫描的扫描任务" onclick="importTask({{ row.id }}, this)">⤵</button>
         <form method="post" action="{{ url_for('delete_single', id_=row.id, next=request.full_path) }}" class="del-form-inline" onsubmit="return confirm('确定删除该地址？');">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button type="submit" class="btn-icon btn-icon-del" title="删除">🗑</button>

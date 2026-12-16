@@ -219,3 +219,14 @@ function queryQuota() {
   }
 })();
 
+
+function importTask(id, btn) {
+  if (!confirm('把这条播放地址导入到 IP扫描 的扫描任务？')) return;
+  btn.disabled = true;
+  var csrf = document.querySelector('meta[name="csrf-token"]').content;
+  fetch('/import_task/' + id, {method: 'POST', headers: {'X-CSRFToken': csrf}})
+    .then(function(r){ return r.json(); })
+    .then(function(d){ flash(d.msg || (d.ok ? '已导入' : '导入失败')); })
+    .catch(function(e){ flash('导入失败: ' + e.message); })
+    .finally(function(){ btn.disabled = false; });
+}

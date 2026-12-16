@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.1.2**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.1.3**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -36,7 +36,7 @@ scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.1.2，页面页脚同步显示）
+VERSION             版本号（当前 v1.1.3，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -150,6 +150,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+
+- **v1.1.3**：地址列表操作列新增「导入」按钮，一键把完整播放地址导入 IP扫描的扫描任务（自动识别 UDP/HLS、C 段 ±5、重复导入拦截）。
 
 - **v1.1.2**：整合 ipscan——顶栏「IP扫描」TAB 切换，共用登录/Token，播放接口 `/udp`、`/hls` 保持根路径（端口 6603→6605），数据隔离 `data/ipscan/`。
 

@@ -188,6 +188,53 @@ def validate_task(name, ttype, fields):
     return None
 
 
+def import_task_from_play_url(play_url, name=''):
+    """把 Quake360 地址列表的完整播放地址导入为扫描任务。
+
+    http://ip:port/udp/239.x.x.x:port -> UDP 任务（ip/port/multicast）
+    其它 http://ip:port/路径 -> HLS 任务（base_ip/port/path）
+    C 段范围默认 ±5（与任务表单默认偏移一致）。已存在相同任务则不重复导入。
+    返回 (ok, msg)。
+    """
+    from urllib.parse import urlparse, unquote
+    u = urlparse((play_url or '').strip())
+    host = u.hostname or ''
+    if u.scheme not in ('http', 'https') or not host:
+        return False, '播放地址格式无法识别'
+    port = u.port or (443 if u.scheme == 'https' else 80)
+    m = re.match(r'^/(?:udp|rtp)/(.+)$', u.path or '')
+    if m:
+        fields = {'name': name or host, 'type': 'udp', 'port': str(port),
+                  'ip': host, 'multicast': unquote(m.group(1)), 'enabled': 'yes'}
+        key = ('udp', host, str(port), fields['multicast'])
+    else:
+        path = u.path or '/'
+        if u.query:
+            path += '?' + u.query
+        fields = {'name': name or host, 'type': 'hls', 'port': str(port),
+                  'base_ip': host, 'path': path, 'enabled': 'yes'}
+        key = ('hls', host, str(port), path)
+    octets = host.split('.')
+    if len(octets) == 4 and all(o.isdigit() for o in octets):
+        c = int(octets[2])
+        fields['start_c'] = str(max(0, c - 5))
+        fields['end_c'] = str(min(255, c + 5))
+    else:
+        fields['start_c'] = fields['end_c'] = '0'
+    err = validate_task(fields['name'], fields['type'], fields)
+    if err:
+        return False, err
+    tasks = load_tasks()
+    for idx, f in tasks:
+        existing = (f.get('type', ''), f.get('ip') or f.get('base_ip', ''),
+                    f.get('port', ''), f.get('multicast') or f.get('path', ''))
+        if existing == key:
+            return False, f'已在扫描任务中（Task{idx} {f.get("name", "")}），无需重复导入'
+    nidx = max([i for i, _ in tasks], default=0) + 1
+    tasks.append((nidx, fields))
+    save_tasks_to_config(tasks)
+    return True, f'已导入扫描任务 Task{nidx}（{fields["name"]}）'
+
 # ── 收集所有节点 ──
 def collect_nodes():
     udp_nodes = []
