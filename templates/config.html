@@ -1,13 +1,13 @@
 {% extends "base.html" %}
-{% block title %}系统配置{% endblock %}
+{% block title %}配置{% endblock %}
 {% block nav %}
 <nav class="nav">
   <span class="brand">Quake360</span>
   <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="/panel">节点面板</a>
   <a href="{{ url_for('history') }}">历史</a>
   <a href="{{ url_for('config') }}" class="active">配置</a>
   <a href="{{ url_for('logs') }}">日志</a>
-  <a href="/ipscan/">IP扫描</a>
   <span class="spacer"></span>
   <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
 </nav>
@@ -16,8 +16,8 @@
 <div class="config-wrap">
   <div class="page-head">
     <div>
-      <h2>系统配置</h2>
-      <p class="hint">每项设置独立填写，底部统一保存；保存后定时任务会自动重新排程。</p>
+      <h2>配置</h2>
+      <p class="hint">点 TAB 切换分类，不用一直往下拉；通用设置 / Quake API / 搜索来源 / 地区与组播ID 底部统一保存，保存后定时任务会自动重新排程。</p>
     </div>
   </div>
 
@@ -26,13 +26,21 @@
   {% if saved %}<div class="alert alert-ok">配置已保存并重新加载调度任务。</div>{% endif %}
   {% if error %}<div class="alert">{{ error }}</div>{% endif %}
 
+  <div class="page-tabs" role="tablist" aria-label="配置分类">
+    {% for key, label in [('general','通用设置'),('quake','Quake API'),('sources','搜索来源'),('regions','地区与组播ID'),('tasks','扫描任务'),('tools','工具箱'),('overview','系统概览'),('backup','备份/恢复')] %}
+    <button type="button" class="page-tab{% if active_tab == key %} active{% endif %}" data-config-tab="{{ key }}" role="tab">{{ label }}</button>
+    {% endfor %}
+  </div>
+
   <form method="post" action="{{ url_for('config') }}" id="config-form">
+    <input type="hidden" name="_tab" id="config-active-tab" value="{{ active_tab }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="config-tab-panel{% if active_tab == 'general' %} active{% endif %}" data-config-panel="general">
     <section class="settings-card">
       <div class="settings-head">
         <div>
           <h3>通用设置</h3>
-          <p>网页登录、自动采集与拉流验证参数。</p>
+          <p>网页登录、扫描间隔、自动采集与拉流验证参数。</p>
         </div>
       </div>
       <div class="form-grid">
@@ -87,7 +95,7 @@
             <input type="checkbox" name="task_auto_disable" value="1" {% if settings.task_auto_disable %}checked{% endif %}>
             <b>启用</b>
           </span>
-          <small>任务连续多次扫描无有效节点自动禁用（保留任务，可在扫描任务页重新启用）。</small>
+          <small>任务连续多次扫描无有效节点自动禁用（保留任务，可在「扫描任务」TAB 重新启用）。</small>
         </label>
         <label class="field">
           <span>自动禁用阈值（连续失败次数）</span>
@@ -100,7 +108,12 @@
             <input type="checkbox" name="remove_timeout_nodes" value="1" {% if settings.remove_timeout_nodes %}checked{% endif %}>
             <b>启用</b>
           </span>
-          <small>节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务（保留任务可重新启用）；已选节点被移除会自动切同组可用节点。</small>
+          <small>节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务（保留任务可在「扫描任务」TAB 重新启用）；已选节点被移除会自动切同组可用节点。</small>
+        </label>
+        <label class="field">
+          <span>扫描间隔（分钟）</span>
+          <input type="number" name="scan_interval_min" value="{{ scan_interval_min }}" min="1" max="1440" required>
+          <small>扫描任务每隔多少分钟自动扫描一次（原系统配置页的扫描间隔，已并入这里）。</small>
         </label>
         <label class="field">
           <span>每日验证小时</span>
@@ -129,7 +142,9 @@
         </label>
       </div>
     </section>
+    </div>
 
+    <div class="config-tab-panel{% if active_tab == 'quake' %} active{% endif %}" data-config-panel="quake">
     <section class="settings-card">
       <div class="settings-head">
         <div>
@@ -174,7 +189,9 @@
         </label>
       </div>
     </section>
+    </div>
 
+    <div class="config-tab-panel{% if active_tab == 'sources' %} active{% endif %}" data-config-panel="sources">
     <section class="settings-card">
       <div class="settings-head">
         <div>
@@ -214,7 +231,9 @@
         </table>
       </div>
     </section>
+    </div>
 
+    <div class="config-tab-panel{% if active_tab == 'regions' %} active{% endif %}" data-config-panel="regions">
     <section class="settings-card">
       <div class="settings-head">
         <div>
@@ -247,7 +266,9 @@
       </div>
     </section>
 
-    <div class="config-savebar">
+    </div>
+
+    <div class="config-savebar" id="config-savebar"{% if active_tab not in ('general','quake','sources','regions') %} style="display:none"{% endif %}>
       <span>所有设置将统一写入 <code>config.ini</code></span>
       <div class="actions">
         <a href="{{ url_for('index') }}" class="btn btn-ghost">取消</a>
@@ -255,11 +276,22 @@
       </div>
     </div>
   </form>
-  <section class="settings-card" style="margin-top:16px">
+
+  <div class="config-tab-panel{% if active_tab == 'tasks' %} active{% endif %}" data-config-panel="tasks">
+    {% if tasks_html %}{{ tasks_html|safe }}{% else %}<section class="settings-card"><p class="hint">请先在「通用设置」改掉初始密码，之后才能管理扫描任务。</p></section>{% endif %}
+  </div>
+  <div class="config-tab-panel{% if active_tab == 'tools' %} active{% endif %}" data-config-panel="tools">
+    {% if tools_html %}{{ tools_html|safe }}{% else %}<section class="settings-card"><p class="hint">请先在「通用设置」改掉初始密码，之后才能使用工具箱。</p></section>{% endif %}
+  </div>
+  <div class="config-tab-panel{% if active_tab == 'overview' %} active{% endif %}" data-config-panel="overview">
+    {% if overview_html %}{{ overview_html|safe }}{% else %}<section class="settings-card"><p class="hint">请先在「通用设置」改掉初始密码，之后才能查看系统概览。</p></section>{% endif %}
+  </div>
+  <div class="config-tab-panel{% if active_tab == 'backup' %} active{% endif %}" data-config-panel="backup">
+  <section class="settings-card">
     <div class="settings-head">
       <div>
         <h3>配置备份 / 恢复</h3>
-        <p>导出主配置、IP扫描任务配置、组播ID 与选中节点；备份含 API Key 与密码哈希，请妥善保管，不要外发。恢复前会自动备份当前配置到 data/backups/。</p>
+        <p>导出主配置、扫描任务配置、组播ID 与选中节点；备份含 API Key 与密码哈希，请妥善保管，不要外发。恢复前会自动备份当前配置到 data/backups/。</p>
       </div>
     </div>
     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:4px 0">
@@ -271,10 +303,42 @@
       </form>
     </div>
   </section>
+  </div>
 </div>
 {% endblock %}
 {% block scripts %}
 <script>
+  // 配置页 TAB 切换：不整页刷新，当前 TAB 写进 URL（?tab=）刷新后保留；
+  // 也认 #tasks 这类 hash。主表单的保存栏只在前四个 TAB 显示。
+  (function() {
+    var MAIN_TABS = ['general', 'quake', 'sources', 'regions'];
+    function activate(tab, push) {
+      var btn = document.querySelector('[data-config-tab="' + tab + '"]');
+      if (!btn) return;
+      document.querySelectorAll('[data-config-tab]').forEach(function(b) {
+        b.classList.toggle('active', b === btn);
+      });
+      document.querySelectorAll('[data-config-panel]').forEach(function(p) {
+        p.classList.toggle('active', p.getAttribute('data-config-panel') === tab);
+      });
+      var savebar = document.getElementById('config-savebar');
+      if (savebar) savebar.style.display = MAIN_TABS.indexOf(tab) >= 0 ? '' : 'none';
+      var hidden = document.getElementById('config-active-tab');
+      if (hidden) hidden.value = tab;
+      btn.scrollIntoView({block: 'nearest', inline: 'nearest'});
+      if (push) {
+        var url = new URL(window.location.href);
+        url.searchParams.set('tab', tab);
+        url.hash = '';
+        history.replaceState(null, '', url.toString());
+      }
+    }
+    document.querySelectorAll('[data-config-tab]').forEach(function(b) {
+      b.addEventListener('click', function() { activate(b.getAttribute('data-config-tab'), true); });
+    });
+    var hash = (window.location.hash || '').replace('#', '');
+    if (hash && document.querySelector('[data-config-tab="' + hash + '"]')) activate(hash, true);
+  })();
   function removeRow(btn) {
     var tr = btn.closest('tr');
     if (tr) tr.parentNode.removeChild(tr);

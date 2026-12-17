@@ -221,7 +221,7 @@ function queryQuota() {
 
 
 function importTask(id, btn) {
-  if (!confirm('把这条播放地址导入到 IP扫描 的扫描任务？')) return;
+  if (!confirm('把这条播放地址导入到扫描任务？')) return;
   btn.disabled = true;
   var csrf = document.querySelector('meta[name="csrf-token"]').content;
   fetch('/import_task/' + id, {method: 'POST', headers: {'X-CSRFToken': csrf}})
@@ -237,7 +237,7 @@ function toggleCheckAll(el) {
 function importTasksBatch() {
   var ids = Array.from(document.querySelectorAll('.row-check:checked')).map(function(c){ return parseInt(c.value, 10); });
   if (!ids.length) { flash('请先勾选要导入的地址'); return; }
-  if (!confirm('把勾选的 ' + ids.length + ' 条播放地址批量导入到 IP扫描 的扫描任务？已存在的会自动跳过。')) return;
+  if (!confirm('把勾选的 ' + ids.length + ' 条播放地址批量导入到扫描任务？已存在的会自动跳过。')) return;
   var btn = document.getElementById('btn-import-batch');
   btn.disabled = true;
   var csrf = document.querySelector('meta[name="csrf-token"]').content;

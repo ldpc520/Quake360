@@ -1,7 +1,9 @@
-"""IP扫描（原 ipscan 项目）整合模块：节点面板 / 扫描任务 / 工具箱 / 播放重定向。
+"""节点面板 / 扫描任务 / 工具箱 / 播放重定向整合模块（原 ipscan 项目）。
 
-整合方式（v1.2.0）：
-- 面板路由挂 Blueprint 前缀 /ipscan，播放重定向 /udp、/hls 保持根路径不变；
+整合方式（v1.2.5 导航整合）：
+- 顶栏一层：地址列表 / 节点面板(/panel) / 历史 / 配置 / 日志；扫描任务、工具箱、
+  系统概览并入配置页 TAB，扫描日志并入日志页 TAB；旧 /ipscan/* 页面 302 跳新位置，
+  内部 API 仍挂 Blueprint 前缀 /ipscan，播放重定向 /udp、/hls 保持根路径不变；
 - 登录与 Token 激活共用 Quake360 主应用（本模块不再有自己的登录/令牌逻辑）；
 - 数据隔离在 data/ipscan/（config.ini、节点文件、scanner.log、组播ID/），
   旧 ipscan 的 data 内容拷入该目录即可迁移；
@@ -52,7 +54,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 # 扫描器集成配置
 ENABLE_SCANNER = os.environ.get('ENABLE_SCANNER', '1') == '1'
-SCAN_INTERVAL = int(os.environ.get('SCAN_INTERVAL', 15 * 60))  # 秒，可通过系统配置页修改
+SCAN_INTERVAL = int(os.environ.get('SCAN_INTERVAL', 15 * 60))  # 秒，可通过配置页「通用设置」修改
 
 # 日志配置
 SCANNER_LOG_FILE = os.path.join(DATA_DIR, 'scanner.log')
@@ -666,12 +668,6 @@ NAV_CSS = r'''
 .topnav .nav-logout{font-size:13px;padding:6px 14px;border-radius:6px;border:1px solid #fff;
   background:#fff;color:#20a53a;cursor:pointer;transition:.15s}
 .topnav .nav-logout:hover{background:#1a8a30;color:#fff;border-color:#1a8a30}
-.subnav{display:flex;align-items:center;gap:4px;padding:8px 18px;background:#fff;
-  border-bottom:1px solid #e3e8e3;flex-wrap:wrap;position:sticky;top:52px;z-index:90;
-  box-shadow:0 2px 8px rgba(0,0,0,.06)}
-.subnav .nav-link{color:#666;text-decoration:none;font-size:13px;padding:5px 12px;border-radius:6px}
-.subnav .nav-link:hover{color:#20a53a}
-.subnav .nav-link.active{color:#20a53a;font-weight:600;background:#eef7ef}
 .gbtn{font-size:13px;padding:6px 14px;border-radius:6px;border:1px solid #20a53a;background:#fff;
   color:#20a53a;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;
   transition:.15s;font-weight:500;line-height:1.4}
@@ -696,25 +692,28 @@ def _is_logged_in():
 
 
 def nav_bar(active):
-    """宝塔绿顶栏 + IP扫描子菜单。未登录（公开面板）只显示品牌+后台登录。"""
+    """宝塔绿一层顶栏。未登录（公开面板）只显示品牌+后台登录。
+
+    active 传新路径（/admin、/panel、/history、/config、/logs）；
+    旧 /ipscan/* 路径自动映射到对应顶栏项高亮。
+    """
     if not _is_logged_in():
         return (NAV_CSS
                 + '<nav class="topnav"><span class="brand">Quake360</span>'
                 + '<span class="spacer"></span>'
-                + '<span class="spacer"></span>'
                 + '<a href="/admin.php" style="font-size:13px;padding:7px 18px;border-radius:6px;'
                 + 'border:1px solid #fff;background:#fff;color:#20a53a;text-decoration:none;font-weight:600">后台登录</a></nav>')
-    main_items = [('/admin', '地址列表'), ('/history', '历史'), ('/config', '配置'),
-                  ('/logs', '日志'), ('/ipscan/', 'IP扫描')]
-    sub_items = [('/ipscan/', '仪表盘'), ('/ipscan/panel', '节点面板'),
-                 ('/ipscan/tasks', '扫描任务'), ('/ipscan/log', '扫描日志'),
-                 ('/ipscan/tools', '工具箱'), ('/ipscan/config', '系统配置')]
+    _active_map = {'/ipscan/panel': '/panel', '/ipscan/': '/config',
+                   '/ipscan/tasks': '/config', '/ipscan/tools': '/config',
+                   '/ipscan/config': '/config', '/ipscan/log': '/logs'}
+    active = _active_map.get(active, active)
+    if active.startswith('/ipscan/ids/'):
+        active = '/panel'
+    main_items = [('/admin', '地址列表'), ('/panel', '节点面板'),
+                  ('/history', '历史'), ('/config', '配置'), ('/logs', '日志')]
     links = ''.join(
-        f'<a class="nav-link{" active" if url == "/ipscan/" else ""}" href="{url}">{name}</a>'
-        for url, name in main_items)
-    sub = ''.join(
         f'<a class="nav-link{" active" if url == active else ""}" href="{url}">{name}</a>'
-        for url, name in sub_items)
+        for url, name in main_items)
     banner = ''
     try:
         import update_check
@@ -735,8 +734,7 @@ def nav_bar(active):
             + '<span class="spacer"></span>'
             + '<form method="post" action="/logout" class="nav-form">'
             + '<button class="nav-logout" type="submit">退出</button></form></nav>'
-            + banner
-            + '<nav class="subnav">' + sub + '</nav>')
+            + banner)
 
 
 # ═══════════════════════════════════════════════════════
@@ -749,29 +747,38 @@ def health():
 
 
 # ═══════════════════════════════════════════════════════
-#  仪表盘
+#  系统概览（原仪表盘，已并入配置页 TAB）
 # ═══════════════════════════════════════════════════════
-@bp.route('/')
-def dashboard():
+def render_overview_body():
+    """系统概览（原仪表盘）body，嵌入配置页「系统概览」TAB。"""
     udp_nodes, hls_nodes = collect_nodes()
     sel_udp = get_all_selected('udp')
     sel_hls = get_all_selected('hls')
     log_size = os.path.getsize(SCANNER_LOG_FILE) if os.path.exists(SCANNER_LOG_FILE) else 0
-    body = render_template_string(DASHBOARD_HTML,
+    return render_template_string(DASHBOARD_HTML,
         udp_total=len(udp_nodes), hls_total=len(hls_nodes),
         udp_sel=len(sel_udp), hls_sel=len(sel_hls),
         scanner_on=ENABLE_SCANNER, scan_interval=SCAN_INTERVAL // 60,
         log_exists=os.path.exists(SCANNER_LOG_FILE),
         log_size=log_size,
         host=request.host)
-    return render_template_string(LAYOUT, title='仪表盘', nav=nav_bar('/ipscan/'),
-                                  body=body, host=request.host)
+
+
+@bp.route('/')
+def dashboard():
+    """旧仪表盘地址兼容：跳配置页「系统概览」TAB。"""
+    return redirect('/config?tab=overview', code=302)
 
 
 # ═══════════════════════════════════════════════════════
 #  节点面板
 # ═══════════════════════════════════════════════════════
 @bp.route('/panel')
+def panel_redirect():
+    """旧节点面板地址兼容：跳顶栏新址 /panel（公开/登录行为不变）。"""
+    return redirect('/panel', code=302)
+
+
 def panel():
     if not session.get('csrf_token'):
         session['csrf_token'] = secrets.token_hex(16)
@@ -797,7 +804,7 @@ def panel():
         for e in switches:
             e['reason_cn'] = reason_cn.get(e.get('reason'), '不可用')
         body += render_template_string(SWITCH_HTML, switches=switches)
-    return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/ipscan/panel'),
+    return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/panel'),
                                   body=body, host=request.host)
 
 
@@ -814,16 +821,14 @@ SWITCH_HTML = r'''
 # ═══════════════════════════════════════════════════════
 #  日志查看页
 # ═══════════════════════════════════════════════════════
-@bp.route('/log')
-def view_log():
-    """Web 页面实时查看扫描日志，最新日志在最上面"""
+def render_scan_log_body(lines_arg=None):
+    """扫描日志 body，嵌入日志页「扫描日志」TAB。"""
     lines = 200
     try:
-        n = int(request.args.get('lines', 200))
+        n = int(lines_arg if lines_arg is not None else request.args.get('lines', 200))
         lines = max(10, min(n, 2000))
     except Exception:
         pass
-
     log_text = ''
     if os.path.exists(SCANNER_LOG_FILE):
         try:
@@ -832,14 +837,19 @@ def view_log():
                 log_text = ''.join(all_lines[-lines:])
         except Exception:
             log_text = '读取日志失败'
-
-    body = render_template_string(LOG_HTML,
+    return render_template_string(LOG_HTML,
         log_text=log_text, lines=lines,
         log_file=SCANNER_LOG_FILE,
         log_size=os.path.getsize(SCANNER_LOG_FILE) if os.path.exists(SCANNER_LOG_FILE) else 0,
         host=request.host)
-    return render_template_string(LAYOUT, title='扫描日志', nav=nav_bar('/ipscan/log'),
-                                  body=body, host=request.host)
+
+
+@bp.route('/log')
+def view_log():
+    """旧扫描日志地址兼容：跳日志页「扫描日志」TAB（保留 lines 参数）。"""
+    lines = request.args.get('lines', '').strip()
+    target = '/logs?tab=scan' + (f'&lines={lines}' if lines.isdigit() else '')
+    return redirect(target, code=302)
 
 
 @bp.route('/api/clear_log', methods=['POST'])
@@ -886,7 +896,7 @@ def group_ids(group):
             group=group, lines=[], error=f'未找到「{group}」对应的组播ID列表（按省份+运营商匹配，如广东梅州电信→广东电信.txt），请把列表放进 data/ipscan/组播ID/',
             host=request.host)
         return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                      nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+                                      nav=nav_bar('/panel'), body=body, host=request.host)
 
     # 2) 当前选中节点 ip:port（没有选中则用该分组第一个节点）
     ip_port = get_selected_group('udp', group)
@@ -899,7 +909,7 @@ def group_ids(group):
             group=group, lines=[], error=f'分组「{group}」还没有可用节点，请先在节点面板选择一个节点',
             host=request.host)
         return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                      nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+                                      nav=nav_bar('/panel'), body=body, host=request.host)
 
     lines = []
     with open(file_path, encoding='utf-8') as f:
@@ -912,71 +922,71 @@ def group_ids(group):
     body = render_template_string(IDS_HTML,
         group=f'{group}（套用 {matched}.txt · {ip_port}）', lines=lines, error='', host=request.host)
     return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                  nav=nav_bar('/ipscan/panel'), body=body, host=request.host)
+                                  nav=nav_bar('/panel'), body=body, host=request.host)
 
 
 # ═══════════════════════════════════════════════════════
-#  系统配置页面（含「修改登录密码」）
+#  扫描间隔设置（原系统配置页，已并入配置页「通用设置」；改密也在通用设置）
 # ═══════════════════════════════════════════════════════
-@bp.route('/config', methods=['GET', 'POST'])
-def config_page():
-    msg = ''
-    msg_type = ''  # success / error
+_runtime_scan_interval_min = None
 
-    if request.method == 'POST':
-        action = request.form.get('action', '')
 
-        # 修改扫描间隔
-        if action == 'set_scan_interval':
-            try:
-                val = int(request.form.get('scan_interval_min', '15'))
-            except (ValueError, TypeError):
-                val = 15
-            val = max(1, min(1440, val))
-            global SCAN_INTERVAL
-            SCAN_INTERVAL = val * 60
-            cfg_p = configparser.ConfigParser(interpolation=None)
-            cfg_p.read(CONFIG_FILE, encoding='utf-8')
-            if not cfg_p.has_section('Settings'):
-                cfg_p.add_section('Settings')
-            cfg_p.set('Settings', 'scan_interval', str(val))
-            try:
-                import scanner as _sc_mod
-                _lock = getattr(_sc_mod, 'WRITE_LOCK', None)
-            except ImportError:
-                _lock = None
-            def _w():
-                cfg_p.write(open(CONFIG_FILE, 'w', encoding='utf-8'))
-            if _lock:
-                with _lock:
-                    _w()
-            else:
-                _w()
-            config_page._runtime_scan_interval = val
-            msg, msg_type = f'扫描间隔已更新为每 {val} 分钟 ✓', 'success'
-
-    # 读取当前扫描间隔（分钟）
-    _cfg = configparser.ConfigParser(interpolation=None)
-    _cfg.read(CONFIG_FILE, encoding='utf-8')
-    _si = 15
-    if _cfg.has_section('Settings'):
+def get_scan_interval_min():
+    """当前扫描间隔（分钟）：运行时修改优先，其次 data/ipscan/config.ini。"""
+    if _runtime_scan_interval_min is not None:
+        return _runtime_scan_interval_min
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(CONFIG_FILE, encoding='utf-8')
+    if cfg.has_section('Settings'):
         try:
-            _si = int(_cfg.get('Settings', 'scan_interval', fallback='15'))
+            return max(1, min(1440, int(cfg.get('Settings', 'scan_interval', fallback='15'))))
         except (ValueError, TypeError):
             pass
-    # 全局变量优先（运行时已修改过）
-    if hasattr(config_page, '_runtime_scan_interval'):
-        _si = config_page._runtime_scan_interval
-
-    body = render_template_string(CONFIG_HTML,
-        msg=msg, msg_type=msg_type,
-        scan_interval_min=_si, host=request.host)
-    return render_template_string(LAYOUT, title='系统配置', nav=nav_bar('/ipscan/config'),
-                                  body=body, host=request.host)
+    return 15
 
 
-@bp.route('/tasks', methods=['GET', 'POST'])
-def tasks_page():
+def set_scan_interval_min(val):
+    """保存扫描间隔（分钟，1-1440）：更新运行时变量并写回 ipscan 配置。"""
+    global SCAN_INTERVAL, _runtime_scan_interval_min
+    val = max(1, min(1440, int(val)))
+    SCAN_INTERVAL = val * 60
+    _runtime_scan_interval_min = val
+    cfg_p = configparser.ConfigParser(interpolation=None)
+    cfg_p.read(CONFIG_FILE, encoding='utf-8')
+    if not cfg_p.has_section('Settings'):
+        cfg_p.add_section('Settings')
+    cfg_p.set('Settings', 'scan_interval', str(val))
+    try:
+        import scanner as _sc_mod
+        _lock = getattr(_sc_mod, 'WRITE_LOCK', None)
+    except ImportError:
+        _lock = None
+    def _w():
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            cfg_p.write(f)
+    if _lock:
+        with _lock:
+            _w()
+    else:
+        _w()
+    return val
+
+
+@bp.route('/config', methods=['GET', 'POST'])
+def config_page():
+    """旧系统配置地址兼容：GET 跳配置页「通用设置」；旧表单 POST 保存扫描间隔后跳回。"""
+    if request.method == 'POST' and request.form.get('action') == 'set_scan_interval':
+        try:
+            val = int(request.form.get('scan_interval_min', '15'))
+        except (ValueError, TypeError):
+            val = 15
+        val = set_scan_interval_min(val)
+        session['flash_config'] = {'msg': f'扫描间隔已更新为每 {val} 分钟 ✓',
+                                   'msg_type': 'success'}
+    return redirect('/config?tab=general', code=302)
+
+
+def handle_tasks_post():
     msg = ''
     msg_type = ''  # success / error
     task_form = None
@@ -1059,6 +1069,11 @@ def tasks_page():
                 msg, msg_type = f'任务 #{idx} 已删除 ✓', 'success'
             except (ValueError, TypeError):
                 msg, msg_type = '任务编号无效', 'error'
+    return msg, msg_type, task_form, task_open
+
+
+def render_tasks_body(msg='', msg_type='', task_form=None, task_open=False):
+    """扫描任务 body，嵌入配置页「扫描任务」TAB。"""
     # 当前任务列表（用于页面展示）
     tasks = load_tasks()
     tasks_json = [{
@@ -1075,11 +1090,19 @@ def tasks_page():
         'end_c': f.get('end_c', ''),
     } for i, f in tasks]
 
-    body = render_template_string(TASKS_HTML,
+    return render_template_string(TASKS_HTML,
         msg=msg, msg_type=msg_type,
         tasks_json=tasks_json, task_form=task_form, task_open=task_open)
-    return render_template_string(LAYOUT, title='扫描任务', nav=nav_bar('/ipscan/tasks'),
-                                  body=body, host=request.host)
+
+
+@bp.route('/tasks', methods=['GET', 'POST'])
+def tasks_page():
+    """旧扫描任务地址兼容：GET 跳配置页「扫描任务」TAB；旧表单 POST 处理后跳回（消息经 session 带回）。"""
+    if request.method == 'POST':
+        msg, msg_type, task_form, task_open = handle_tasks_post()
+        session['flash_task'] = {'msg': msg, 'msg_type': msg_type,
+                                 'task_form': task_form, 'task_open': task_open}
+    return redirect('/config?tab=tasks', code=302)
 
 
 # ── API: 选择节点（按分组存储） ──
@@ -1221,7 +1244,7 @@ def proxy_udp(group, channel_id):
             f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
             f'background:#f0f2f0;color:#333">'
             f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] UDP 节点</h2>'
-            f'<p>请先访问 <a style="color:#20a53a" href="/ipscan/panel">面板</a> 选择节点</p>'
+            f'<p>请先访问 <a style="color:#20a53a" href="/panel">面板</a> 选择节点</p>'
             f'</body></html>',
             status=503, content_type='text/html; charset=utf-8')
 
@@ -1239,7 +1262,7 @@ def proxy_hls(group, channel_id):
             f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
             f'background:#f0f2f0;color:#333">'
             f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] HLS 节点</h2>'
-            f'<p>请先访问 <a style="color:#20a53a" href="/ipscan/panel">面板</a> 选择节点</p>'
+            f'<p>请先访问 <a style="color:#20a53a" href="/panel">面板</a> 选择节点</p>'
             f'</body></html>',
             status=503, content_type='text/html; charset=utf-8')
 
@@ -1260,7 +1283,7 @@ LAYOUT = r'''
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>{{ title }} - Quake360 IP扫描</title>
+<title>{{ title }} - Quake360</title>
 <style>
 :root{--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;
 --dim:#888888;--accent:#20a53a;--accent2:#20a53a;--danger:#e74c3c;--warn:#e6a23c;}
@@ -1412,9 +1435,9 @@ DASHBOARD_HTML = r'''
   </div>
 
   <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:24px">
-    <a href="/ipscan/panel" style="padding:10px 22px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-size:14px;font-weight:600">➡️ 进入节点面板</a>
-    <a href="/ipscan/log" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">📋 查看日志</a>
-    <a href="/ipscan/config" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">⚙️ 系统配置</a>
+    <a href="/panel" style="padding:10px 22px;border-radius:10px;background:#fff;border:1px solid var(--accent);color:var(--accent);text-decoration:none;font-size:14px;font-weight:600">➡️ 进入节点面板</a>
+    <a href="/logs?tab=scan" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">📋 查看扫描日志</a>
+    <a href="/config?tab=general" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">⚙️ 通用设置</a>
   </div>
 </div>
 <style>
@@ -1426,44 +1449,6 @@ DASHBOARD_HTML = r'''
 </style>
 '''
 
-CONFIG_HTML = r'''
-<div class="container" style="max-width:680px;margin:0 auto;padding:24px 16px 40px">
-  <h1 style="font-size:22px;color:var(--text);margin-bottom:18px">⚙️ 系统配置</h1>
-
-  {% if msg %}
-  <p class="msg {{ 'msg-success' if msg_type=='success' else 'msg-error' }}">{{ msg }}</p>
-  {% endif %}
-
-  <!-- 系统设置（扫描间隔） -->
-  <div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:24px;margin-bottom:22px">
-    <!-- 扫描间隔（单行紧凑） -->
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <h2 style="font-size:15px;color:var(--text);margin:0;white-space:nowrap">⏱️ 扫描间隔</h2>
-      <form method="post" action="/ipscan/config" style="display:flex;align-items:center;gap:6px;margin:0">
-        <input type="hidden" name="action" value="set_scan_interval">
-        <span style="font-size:13px;color:var(--text);white-space:nowrap">每隔</span>
-        <input type="number" name="scan_interval_min" value="{{ scan_interval_min }}" min="1" max="1440" required
-               style="width:64px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;text-align:center;outline:none">
-        <span style="font-size:13px;color:var(--text)">分钟自动扫描</span>
-        <button class="btn btn-primary" type="submit" style="padding:6px 16px;font-size:13px">保存</button>
-      </form>
-    </div>
-  </div>
-</div>
-<style>
-input[type=password], input[type=text]{width:100%;padding:11px 14px;border-radius:10px;border:1px solid var(--border);
-background:var(--bg);color:var(--text);font-size:14px;outline:none;margin-bottom:4px}
-input[type=text]:focus,input[type=password]:focus{border-color:var(--accent)}
-.btn{padding:9px 22px;border-radius:10px;border:none;font-size:14px;cursor:pointer;font-weight:600;transition:all .2s}
-.btn-primary{background:var(--accent);color:#fff}
-.btn-primary:hover{background:#1a8a30}
-.msg{font-size:14px;margin-bottom:16px;padding:10px 16px;border-radius:8px}
-.msg-success{background:#064e3b;color:#6ee7b7}
-.msg-error{background:#7f1d1d;color:#fca5a5}
-.hint{font-size:12px;color:var(--warn);margin-top:10px}
-[data-theme="light"] input[type=password],[data-theme="light"] input[type=text]{background:#fff;border-color:#d1d5db;color:var(--text)}
-</style>
-'''
 
 TASKS_HTML = r'''
   <div class="container" style="max-width:900px;margin:0 auto;padding:24px 16px 40px">
@@ -1499,7 +1484,7 @@ TASKS_HTML = r'''
 <div id="modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;align-items:center;justify-content:center;padding:16px">
   <div style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;width:100%;max-width:460px;max-height:90vh;overflow-y:auto">
     <h3 id="modal-title" style="font-size:17px;color:var(--text);margin-bottom:16px">新增任务</h3>
-    <form id="task-form" method="post" action="/ipscan/tasks">
+    <form id="task-form" method="post" action="/config?tab=tasks">
       <input type="hidden" name="action" value="save_task">
       <input type="hidden" name="task_index" id="task_index" value="">
       <label class="fld" id="lbl-task-no">Task 序号
@@ -1580,7 +1565,7 @@ TASKS_HTML = r'''
   </div>
 </div>
 <!-- 删除用隐藏表单 -->
-<form id="del-form" method="post" action="/ipscan/tasks" style="display:none">
+<form id="del-form" method="post" action="/config?tab=tasks" style="display:none">
   <input type="hidden" name="action" value="delete_task">
   <input type="hidden" name="task_index" id="del_index">
 </form>
@@ -1674,10 +1659,10 @@ function renderTasks(){
     var range = (t.start_c||'?')+' - '+(t.end_c||'?');
     var on = (t.enabled||'yes')==='yes';
     h += '<div class="task-item">';
-    h += '<div class="tmain"><div class="tname"><span class="task-idx">'+t.index+'</span> '+esc(t.name)+' ';
+    h += '<div class="tmain"><div class="tname"><span class="task-idx">'+t.index+'</span> '+taskEsc(t.name)+' ';
     h += '<span class="badge '+(isUdp?'badge-udp':'badge-hls')+'">'+(isUdp?'UDP':'HLS')+'</span> ';
     h += '<span class="badge '+(on?'badge-on':'badge-off')+'">'+(on?'启用':'禁用')+'</span></div>';
-    h += '<div class="tmeta"><span class="m-ip">'+esc(server)+':'+esc(t.port||'')+'</span> &nbsp;|&nbsp; <span class="m-range">C段 '+esc(range)+'</span> &nbsp;|&nbsp; <span class="m-extra">'+esc(extra)+'</span></div></div>';
+    h += '<div class="tmeta"><span class="m-ip">'+taskEsc(server)+':'+taskEsc(t.port||'')+'</span> &nbsp;|&nbsp; <span class="m-range">C段 '+taskEsc(range)+'</span> &nbsp;|&nbsp; <span class="m-extra">'+taskEsc(extra)+'</span></div></div>';
     h += '<div class="task-btns">';
     h += '<button class="tbtn" onclick="openEdit('+t.index+')">编辑</button>';
     h += '<button class="tbtn del" onclick="deleteTask('+t.index+')">删除</button>';
@@ -1688,7 +1673,7 @@ function renderTasks(){
   if(shown) shown.textContent = list.length;
 }
 
-function esc(s){ s = s==null?'':String(s); return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function taskEsc(s){ s = s==null?'':String(s); return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 function openAdd(){
   document.getElementById('task-form').reset();
@@ -1898,7 +1883,7 @@ renderTasks();
 '''
 
 LOG_HTML = r'''
-<div class="log-page">
+<div class="scan-log-page">
 <div class="top">
   <h1><span class="icon">📋</span>扫描日志</h1>
   <span class="info">{{ "%.1f"|format(log_size/1024) if log_size else 0 }} KB</span>
@@ -1908,7 +1893,7 @@ LOG_HTML = r'''
     <label class="auto-refresh"><input type="checkbox" id="auto" checked onchange="toggleAuto()"> 自动刷新</label>
     <button class="clear-log" onclick="clearLog()">清空日志</button>
     <button class="scan-now" id="scanNowBtn" onclick="triggerScan()">🔄 立即扫描</button>
-    <button class="refresh" onclick="location.reload()">刷新</button>
+    <button class="refresh" onclick="location.href='/logs?tab=scan'">刷新</button>
   </div>
 </div>
 <div class="log-wrap">
@@ -1923,40 +1908,41 @@ LOG_HTML = r'''
 </div>
 </div>
 <style>
-:root {--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;--dim:#888888;--accent:#20a53a;--warn:#e6a23c;--err:#e74c3c;--ok:#20a53a}
-.log-page{font-family:'Consolas','Courier New',monospace;min-height:calc(100vh - 52px);overflow-x:hidden}
-.top{background:var(--card);border-bottom:1px solid var(--border);padding:10px 20px;display:flex;align-items:center;gap:14px}
-.top h1{font-size:15px;color:var(--text);white-space:nowrap;display:flex;align-items:center;gap:6px}
-.top .info{font-size:11px;color:var(--dim);white-space:nowrap}
-.top .spacer{flex:1;min-width:0}
-.top a,.top button{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none;transition:.15s;white-space:nowrap}
-.top a:hover,.top button:hover{border-color:var(--accent);color:var(--accent)}
-.top .refresh:hover{border-color:var(--ok);color:var(--ok)}
-.top .clear-log:hover{border-color:var(--err);color:var(--err)}
-.top .scan-now{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid rgba(32,165,58,.4);background:rgba(32,165,58,.08);color:var(--ok);cursor:pointer;transition:.15s;white-space:nowrap;font-weight:600}
-.top .scan-now:hover{border-color:var(--ok);background:rgba(32,165,58,.15);color:#fff}
-.top .scan-now:disabled{opacity:.5;cursor:not-allowed}
-.log-wrap{max-width:1200px;margin:0 auto;padding:12px 20px 40px}
-.log-line{font-size:13px;line-height:1.8;white-space:pre-wrap;word-break:break-all;padding:2px 8px;border-radius:3px;margin:1px 0;transition:background .1s}
-.log-line:hover{background:rgba(255,255,255,.03)}
-.log-line.info{color:var(--text)}
-.log-line.warn{color:var(--warn);background:rgba(234,179,8,.05)}
-.log-line.err{color:var(--err);background:rgba(239,68,68,.05)}
-.empty{text-align:center;padding:80px 20px;color:var(--dim);font-size:14px}
-.empty .icon{font-size:40px;display:block;margin-bottom:12px;opacity:.3}
+.scan-log-page{--bg:#f0f2f0;--card:#ffffff;--border:#e3e8e3;--text:#333333;--dim:#888888;--accent:#20a53a;--warn:#e6a23c;--err:#e74c3c;--ok:#20a53a}
+.scan-log-page{font-family:'Consolas','Courier New',monospace;min-height:calc(100vh - 52px);overflow-x:hidden}
+.scan-log-page .top{background:var(--card);border-bottom:1px solid var(--border);padding:10px 20px;display:flex;align-items:center;gap:14px}
+.scan-log-page .top h1{font-size:15px;color:var(--text);white-space:nowrap;display:flex;align-items:center;gap:6px}
+.scan-log-page .top .info{font-size:11px;color:var(--dim);white-space:nowrap}
+.scan-log-page .top .spacer{flex:1;min-width:0}
+.scan-log-page .top a,.top button{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none;transition:.15s;white-space:nowrap}
+.scan-log-page .top a:hover,.top button:hover{border-color:var(--accent);color:var(--accent)}
+.scan-log-page .top .refresh:hover{border-color:var(--ok);color:var(--ok)}
+.scan-log-page .top .clear-log:hover{border-color:var(--err);color:var(--err)}
+.scan-log-page .top .scan-now{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid rgba(32,165,58,.4);background:rgba(32,165,58,.08);color:var(--ok);cursor:pointer;transition:.15s;white-space:nowrap;font-weight:600}
+.scan-log-page .top .scan-now:hover{border-color:var(--ok);background:rgba(32,165,58,.15);color:#fff}
+.scan-log-page .top .scan-now:disabled{opacity:.5;cursor:not-allowed}
+.scan-log-page .log-wrap{max-width:1200px;margin:0 auto;padding:12px 20px 40px}
+.scan-log-page .log-line{font-size:13px;line-height:1.8;white-space:pre-wrap;word-break:break-all;padding:2px 8px;border-radius:3px;margin:1px 0;transition:background .1s}
+.scan-log-page .log-line:hover{background:rgba(255,255,255,.03)}
+.scan-log-page .log-line.info{color:var(--text)}
+.scan-log-page .log-line.warn{color:var(--warn);background:rgba(234,179,8,.05)}
+.scan-log-page .log-line.err{color:var(--err);background:rgba(239,68,68,.05)}
+.scan-log-page .empty{text-align:center;padding:80px 20px;color:var(--dim);font-size:14px}
+.scan-log-page .empty .icon{font-size:40px;display:block;margin-bottom:12px;opacity:.3}
 @media(max-width:768px){
-  .top{flex-wrap:wrap;padding:10px 14px;gap:8px}
-  .top h1{font-size:14px;width:100%}
-  .top .info{font-size:10px;order:10}
-  .top .auto-row{order:20;display:flex;align-items:center;gap:8px;width:100%}
-  .top a,.top button{font-size:11px;padding:5px 12px}
-  .log-wrap{padding:8px 10px 30px;max-width:100%}
-  .log-line{font-size:11px;line-height:1.7;padding:2px 6px}
-  .empty{padding:60px 16px;font-size:13px}
+  .scan-log-page .top{flex-wrap:wrap;padding:10px 14px;gap:8px}
+  .scan-log-page .top h1{font-size:14px;width:100%}
+  .scan-log-page .top .info{font-size:10px;order:10}
+  .scan-log-page .top .auto-row{order:20;display:flex;align-items:center;gap:8px;width:100%}
+  .scan-log-page .top a,.top button{font-size:11px;padding:5px 12px}
+  .scan-log-page .log-wrap{padding:8px 10px 30px;max-width:100%}
+  .scan-log-page .log-line{font-size:11px;line-height:1.7;padding:2px 6px}
+  .scan-log-page .empty{padding:60px 16px;font-size:13px}
 }
 </style>
 <script>
 var auto = true;
+var scanTabActive = new URLSearchParams(location.search).get('tab') === 'scan';
 function toggleAuto(){auto = document.getElementById('auto').checked}
 function clearLog(){
   if(!confirm('确定要清空扫描日志吗？此操作不可恢复。')) return;
@@ -1965,7 +1951,7 @@ function clearLog(){
   fetch('/ipscan/api/clear_log', {method:'POST'})
     .then(function(r){return r.json()})
     .then(function(d){
-      if(d.ok){ location.reload(); }
+      if(d.ok){ location.href = '/logs?tab=scan'; }
       else { alert('清空失败：' + (d.error || '未知错误')); btn.disabled=false; btn.textContent='清空日志'; }
     })
     .catch(function(e){ alert('请求失败：' + e); btn.disabled=false; btn.textContent='清空日志'; });
@@ -1995,14 +1981,14 @@ function triggerScan(){
       btn.disabled = false; btn.textContent = '🔄 立即扫描';
     });
 }
-setInterval(function(){if(auto) location.reload()}, 5000);
-window.scrollTo(0, document.body.scrollHeight);
+setInterval(function(){if(auto && scanTabActive) location.reload()}, 5000);
+if(scanTabActive) window.scrollTo(0, document.body.scrollHeight);
 </script>
 '''
 
 IDS_HTML = r'''
 <div class="ct" style="max-width:860px;margin:0 auto;padding:16px 12px 40px">
-<a class="back" href="/ipscan/panel" style="display:inline-flex;margin-bottom:14px;font-size:13px;color:var(--accent);text-decoration:none">← 返回面板</a>
+<a class="back" href="/panel" style="display:inline-flex;margin-bottom:14px;font-size:13px;color:var(--accent);text-decoration:none">← 返回面板</a>
 <h1 style="font-size:18px;text-align:center;margin-bottom:6px;color:var(--text)">整套 ID <span style="color:var(--accent)">{{ group }}</span></h1>
 <p class="sub" style="text-align:center;font-size:12px;color:var(--dim);margin-bottom:16px">把文件中的 ip:prot 替换为当前代理地址</p>
 
@@ -2232,7 +2218,7 @@ function renderBars(){
     h += '<div class="gbtns" style="display:flex;gap:8px;flex-wrap:wrap;max-width:100%">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
     if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')">清除</button>';
-    h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank">整套ID</a>';
+    h += '<a class="gbtn" href="'+(ct==='hls'?('/config?tab=tools&server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank">整套ID</a>';
     h += '</div></div>';
     h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
     h += '</div>';
@@ -2753,14 +2739,25 @@ def lookup_ip_info(ip):
 
 
 
-# ── 工具箱首页 ──
-@bp.route('/tools')
-def tools_page():
-    server = request.args.get('server', '').strip()
+# ── 工具箱（已并入配置页 TAB）──
+def render_tools_body(server=''):
+    """工具箱 body，嵌入配置页「工具箱」TAB。"""
+    server = (server or '').strip()
     if server and not re.match(r'^[\w.\-\[\]:]+$', server):
         server = ''
-    body = render_template_string(TOOLS_HTML, autotab='', autoserver=server, hint='', host=request.host)
-    return render_template_string(LAYOUT, title='工具箱', nav=nav_bar('/ipscan/tools'), body=body, host=request.host)
+    return render_template_string(TOOLS_HTML, autotab='', autoserver=server,
+                                  hint='', host=request.host)
+
+
+@bp.route('/tools')
+def tools_page():
+    """旧工具箱地址兼容：跳配置页「工具箱」TAB（保留 server 参数）。"""
+    server = request.args.get('server', '').strip()
+    target = '/config?tab=tools'
+    if server and re.match(r'^[\w.\-\[\]:]+$', server):
+        from urllib.parse import quote
+        target += '&server=' + quote(server, safe='')
+    return redirect(target, code=302)
 # ── 进度 API ──
 @bp.route('/api/progress')
 def api_progress():

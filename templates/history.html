@@ -4,10 +4,10 @@
 <nav class="nav">
   <span class="brand">Quake360</span>
   <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="/panel">节点面板</a>
   <a href="{{ url_for('history') }}" class="active">历史</a>
   <a href="{{ url_for('config') }}">配置</a>
   <a href="{{ url_for('logs') }}">日志</a>
-  <a href="/ipscan/">IP扫描</a>
   <span class="spacer"></span>
   <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
 </nav>

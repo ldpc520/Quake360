@@ -50,15 +50,16 @@ import backup as backup_mod
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
 
-# IP扫描整合（v1.2.0）：面板挂 /ipscan，播放重定向 /udp、/hls 保持根路径
+# 节点面板/扫描整合：内部 API 挂 /ipscan，播放重定向 /udp、/hls 保持根路径；
+# v1.2.5 导航整合后顶栏一层，旧 /ipscan/* 页面 302 跳新位置
 app.register_blueprint(ipscan_panel.bp)
 app.register_blueprint(ipscan_panel.play_bp)
 # 公开端点（v1.1.8）：根路径节点面板只公开查看/选节点/测速/整套ID，
 # 播放接口公开（播放器无法带登录态）；其余后台走统一登录/Token/CSRF
 _PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls')
 _PUBLIC_ENDPOINTS = _PLAY_ENDPOINTS + (
-    'public_panel', 'login', 'login_redirect', 'activate', 'static',
-    'ipscan.panel', 'ipscan.api_select', 'ipscan.api_speedtest',
+    'public_panel', 'node_panel', 'login', 'login_redirect', 'activate', 'static',
+    'ipscan.panel_redirect', 'ipscan.api_select', 'ipscan.api_speedtest',
     'ipscan.api_speedtest_batch', 'ipscan.group_ids', 'ipscan.health',
 )
 
@@ -303,8 +304,10 @@ def logout():
 
 @app.after_request
 def _inject_public_csrf(resp):
-    # 根路径公开面板是主应用路由，蓝图的 after_request 覆盖不到，这里补注入
-    if request.endpoint == 'public_panel':
+    # 公开/节点面板、配置页（嵌入扫描任务/工具箱）、日志页（嵌入扫描日志）
+    # 是主应用路由，蓝图的 after_request 覆盖不到，这里补注入 CSRF
+    # （fetch 自动带头、POST 表单自动补隐藏字段）。
+    if request.endpoint in ('public_panel', 'node_panel', 'config', 'logs'):
         return ipscan_panel._inject_csrf(resp)
     return resp
 
@@ -312,6 +315,13 @@ def _inject_public_csrf(resp):
 @app.route('/')
 def public_panel():
     """根路径公开节点面板：查看/选节点/测速无需登录，其它后台仍需登录。"""
+    _ensure_csrf_token()
+    return ipscan_panel.panel()
+
+
+@app.route('/panel')
+def node_panel():
+    """顶栏「节点面板」新址：登录后完整面板；未登录与根路径一致只公开查看/选节点。"""
     _ensure_csrf_token()
     return ipscan_panel.panel()
 
@@ -413,9 +423,59 @@ def _source_rows_from_settings(settings):
     return out
 
 
+
+CONFIG_TABS = ('general', 'quake', 'sources', 'regions', 'tasks', 'tools',
+               'overview', 'backup')
+
+
+def _valid_config_tab(tab, default='general'):
+    return tab if tab in CONFIG_TABS else default
+
+
+def _render_config(settings, region_rows, source_rows, error=None, saved=False,
+                   backup_ok=None, must_change=False, active_tab='general',
+                   task_flash=None, status=200):
+    """渲染配置页（TAB 整合）：通用/Quake/来源/地区走主表单，扫描任务/工具箱/
+    系统概览嵌入原页面 body，备份/恢复独立 TAB。仍是初始密码时不嵌入
+    任务/工具箱/概览，避免绕过强制改密。"""
+    if task_flash is None:
+        task_flash = session.pop('flash_task', None) or {}
+    config_flash = session.pop('flash_config', None) or {}
+    if config_flash.get('msg') and not error:
+        backup_ok = backup_ok or config_flash['msg']
+        saved = True
+    if must_change:
+        overview_html = tasks_html = tools_html = ''
+    else:
+        overview_html = ipscan_panel.render_overview_body()
+        tasks_html = ipscan_panel.render_tasks_body(
+            msg=task_flash.get('msg', ''), msg_type=task_flash.get('msg_type', ''),
+            task_form=task_flash.get('task_form'),
+            task_open=bool(task_flash.get('task_open')))
+        tools_html = ipscan_panel.render_tools_body(request.args.get('server', ''))
+    html = render_template(
+        'config.html', settings=settings, region_rows=region_rows,
+        source_rows=source_rows, error=error, saved=saved, backup_ok=backup_ok,
+        must_change=must_change, active_tab=_valid_config_tab(active_tab),
+        scan_interval_min=ipscan_panel.get_scan_interval_min(),
+        overview_html=overview_html, tasks_html=tasks_html, tools_html=tools_html)
+    return (html, status) if status != 200 else html
+
+
 @app.route('/config', methods=['GET', 'POST'])
 def config():
     if request.method == 'POST':
+        # 扫描任务 TAB 的新增/编辑/删除表单（原 /ipscan/tasks）也提交到这里
+        if request.form.get('action') in ('save_task', 'delete_task'):
+            if is_default_password():
+                return redirect(url_for('config', tab='general', must_change='1'))
+            msg, msg_type, task_form, task_open = ipscan_panel.handle_tasks_post()
+            settings, region_rows, source_rows = _config_context()
+            return _render_config(
+                settings, region_rows, source_rows, active_tab='tasks',
+                task_flash={'msg': msg, 'msg_type': msg_type,
+                            'task_form': task_form, 'task_open': task_open})
+        active_tab = _valid_config_tab(request.form.get('_tab'))
         settings = {
             'password': request.form.get('password', ''),
             'bind_host': request.form.get('bind_host', '127.0.0.1'),
@@ -454,33 +514,45 @@ def config():
         ]
         if is_default_password() and not settings['password'].strip():
             settings['quota_precheck'] = bool(settings['quota_precheck'])
-            return render_template(
-                'config.html', settings=settings, region_rows=region_rows,
-                source_rows=_source_rows_from_settings(settings),
+            return _render_config(
+                settings, region_rows, _source_rows_from_settings(settings),
                 error='当前仍是初始密码，请先设置至少 8 位的新密码再保存',
-                saved=False, must_change=True,
-            ), 400
+                saved=False, must_change=True, active_tab='general', status=400)
         try:
+            # 通用设置里的扫描间隔（原系统配置页）先校验，避免主配置已保存才报错
+            scan_interval_raw = request.form.get('scan_interval_min', '').strip()
+            scan_interval_min = None
+            if scan_interval_raw:
+                try:
+                    scan_interval_min = int(scan_interval_raw)
+                except ValueError:
+                    raise ValueError('扫描间隔必须是 1-1440 的整数分钟')
+                if not 1 <= scan_interval_min <= 1440:
+                    raise ValueError('扫描间隔必须是 1-1440 的整数分钟')
             save_structured_config(settings, region_rows)
+            if scan_interval_min is not None:
+                ipscan_panel.set_scan_interval_min(scan_interval_min)
             scheduler_setup.setup_scheduler()
-            return redirect(url_for('config', saved='1'))
+            return redirect(url_for('config', saved='1', tab=active_tab))
         except ValueError as e:
             settings['quota_precheck'] = bool(settings['quota_precheck'])
             source_rows = _source_rows_from_settings(settings)
-            return render_template(
-                'config.html', settings=settings, region_rows=region_rows,
-                source_rows=source_rows, error=str(e), saved=False,
-                must_change=is_default_password(),
-            ), 400
+            return _render_config(
+                settings, region_rows, source_rows, error=str(e), saved=False,
+                must_change=is_default_password(), active_tab=active_tab, status=400)
 
     settings, region_rows, source_rows = _config_context()
-    return render_template(
-        'config.html', settings=settings, region_rows=region_rows, source_rows=source_rows,
+    default_tab = 'backup' if (request.args.get('backup_ok')
+                               or request.args.get('backup_error')) else 'general'
+    if request.args.get('server') and not request.args.get('tab'):
+        default_tab = 'tools'
+    return _render_config(
+        settings, region_rows, source_rows,
         error=request.args.get('backup_error'),
         saved=request.args.get('saved') == '1' or bool(request.args.get('backup_ok')),
         backup_ok=request.args.get('backup_ok'),
         must_change=is_default_password(),
-    )
+        active_tab=_valid_config_tab(request.args.get('tab'), default_tab))
 
 
 
@@ -499,16 +571,16 @@ def backup_import():
     """导入恢复配置备份；恢复前自动备份当前，完成后重新排程。"""
     f = request.files.get('backup_file')
     if not f or not f.filename:
-        return redirect(url_for('config', backup_error='请选择备份 zip 文件'))
+        return redirect(url_for('config', tab='backup', backup_error='请选择备份 zip 文件'))
     try:
         count, auto_path = backup_mod.restore_backup_zip(f.read())
     except ValueError as e:
-        return redirect(url_for('config', backup_error=str(e)))
+        return redirect(url_for('config', tab='backup', backup_error=str(e)))
     try:
         scheduler_setup.setup_scheduler()
     except Exception:
         pass
-    return redirect(url_for('config', backup_ok=f'已恢复 {count} 个文件，恢复前自动备份在 {auto_path}'))
+    return redirect(url_for('config', tab='backup', backup_ok=f'已恢复 {count} 个文件，恢复前自动备份在 {auto_path}'))
 
 
 @app.route('/history')
@@ -623,7 +695,7 @@ def _import_row_to_task(row):
 
 @app.route('/import_task/<int:id_>', methods=['POST'])
 def import_task(id_):
-    """把地址列表的一条完整播放地址导入 IP扫描的扫描任务。"""
+    """把地址列表的一条完整播放地址导入扫描任务。"""
     row = next((r for r in get_all_ips() if r['id'] == id_), None)
     if not row:
         return jsonify({'ok': False, 'msg': '地址不存在'}), 404
@@ -633,7 +705,7 @@ def import_task(id_):
 
 @app.route('/import_tasks', methods=['POST'])
 def import_tasks():
-    """批量把勾选的播放地址导入 IP扫描的扫描任务，重复的自动跳过。"""
+    """批量把勾选的播放地址导入扫描任务，重复的自动跳过。"""
     data = request.get_json(silent=True) or {}
     ids = data.get('ids') or []
     if not isinstance(ids, list) or not ids:
@@ -735,7 +807,7 @@ def inject_globals():
 
 @app.route('/logs')
 def logs():
-    """运行日志查看页：倒序展示 data/app.log，支持分页。"""
+    """日志页 TAB：运行日志（data/app.log 倒序分页）| 扫描日志（scanner.log）。"""
     try:
         page = int(request.args.get('page', 1))
     except ValueError:
@@ -762,6 +834,8 @@ def logs():
     return render_template(
         'logs.html', lines=lines, page=page, total_pages=total_pages,
         total=total, per_page=per_page,
+        active_log_tab='scan' if request.args.get('tab') == 'scan' else 'run',
+        scan_log_html=ipscan_panel.render_scan_log_body(),
     )
 
 

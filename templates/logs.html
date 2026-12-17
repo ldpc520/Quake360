@@ -1,19 +1,24 @@
 {% extends "base.html" %}
-{% block title %}运行日志{% endblock %}
+{% block title %}日志{% endblock %}
 {% block nav %}
 <nav class="nav">
   <span class="brand">Quake360</span>
   <a href="{{ url_for('index') }}">地址列表</a>
+  <a href="/panel">节点面板</a>
   <a href="{{ url_for('history') }}">历史</a>
   <a href="{{ url_for('config') }}">配置</a>
   <a href="{{ url_for('logs') }}" class="active">日志</a>
-  <a href="/ipscan/">IP扫描</a>
   <span class="spacer"></span>
   <form method="post" action="{{ url_for('logout') }}" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="btn btn-ghost">退出</button></form>
 </nav>
 {% endblock %}
 {% block content %}
-<h2>运行日志</h2>
+<h2>日志</h2>
+<div class="page-tabs" role="tablist" aria-label="日志分类">
+  <a class="page-tab{% if active_log_tab == 'run' %} active{% endif %}" href="{{ url_for('logs', tab='run') }}">运行日志</a>
+  <a class="page-tab{% if active_log_tab == 'scan' %} active{% endif %}" href="{{ url_for('logs', tab='scan') }}">扫描日志</a>
+</div>
+<div class="config-tab-panel{% if active_log_tab == 'run' %} active{% endif %}" id="log-panel-run">
 <p class="hint">实时捕获后台任务、采集、验证与断流检测的输出；按时间倒序，最新日志在最前。</p>
 
 <div class="toolbar">
@@ -40,13 +45,13 @@
 {% set start_page, end_page = pager_window(page, total_pages) %}
 <div class="pager">
   {% if page > 1 %}
-  <a class="pager-btn" href="{{ url_for('logs', page=1) }}">首页</a>
+  <a class="pager-btn" href="{{ url_for('logs', tab='run', page=1) }}">首页</a>
   {% else %}
   <span class="pager-btn disabled">首页</span>
   {% endif %}
 
   {% if page > 1 %}
-  <a href="{{ url_for('logs', page=page-1) }}">&lt;&lt;</a>
+  <a href="{{ url_for('logs', tab='run', page=page-1) }}">&lt;&lt;</a>
   {% else %}
   <span class="pager-btn disabled">&lt;&lt;</span>
   {% endif %}
@@ -55,12 +60,12 @@
     {% if p == page %}
     <span class="pager-btn current">{{ p }}</span>
     {% else %}
-    <a class="pager-btn" href="{{ url_for('logs', page=p) }}">{{ p }}</a>
+    <a class="pager-btn" href="{{ url_for('logs', tab='run', page=p) }}">{{ p }}</a>
     {% endif %}
   {% endfor %}
 
   {% if page < total_pages %}
-  <a href="{{ url_for('logs', page=page+1) }}">&gt;&gt;</a>
+  <a href="{{ url_for('logs', tab='run', page=page+1) }}">&gt;&gt;</a>
   {% else %}
   <span class="pager-btn disabled">&gt;&gt;</span>
   {% endif %}
@@ -72,6 +77,10 @@
     <button type="submit">Go</button>
   </form>
 </div>
+</div>
+<div class="config-tab-panel{% if active_log_tab == 'scan' %} active{% endif %}" id="log-panel-scan">
+{{ scan_log_html|safe }}
+</div>
 {% endblock %}
 {% block scripts %}
 <script>
@@ -79,6 +88,7 @@
     var p = parseInt(form.page.value, 10);
     if (!p || p < 1 || p > {{ total_pages }}) return false;
     var url = new URL(window.location.href);
+    url.searchParams.set('tab', 'run');
     url.searchParams.set('page', p);
     window.location.href = url.toString();
     return false;
@@ -99,9 +109,9 @@
         if (statusEl) statusEl.textContent = d.msg;
         if (d.ok && what === 'log') {
           // 日志清空后局部刷新
-          var cl = document.querySelector('.log-content');
+          var cl = document.querySelector('#log-panel-run .log-content');
           if (cl) cl.innerHTML = '';
-          var cs = document.querySelector('.toolbar .stat');
+          var cs = document.querySelector('#log-panel-run .toolbar .stat');
           if (cs) cs.textContent = '共 0 行 · 每页 {{ per_page }} 行 · 第 1 / 1 页';
         }
         if (d.ok && what === 'history') {
@@ -118,18 +128,18 @@
         .then(function (r) { return r.text(); })
         .then(function (html) {
           var doc = new DOMParser().parseFromString(html, 'text/html');
-          var nl = doc.querySelector('.log-content');
-          var cl = document.querySelector('.log-content');
+          var nl = doc.querySelector('#log-panel-run .log-content');
+          var cl = document.querySelector('#log-panel-run .log-content');
           if (nl && cl) {
             var prev = cl.scrollTop;
             cl.innerHTML = nl.innerHTML;
             cl.scrollTop = prev;
           }
-          var ns = doc.querySelector('.toolbar .stat');
-          var cs = document.querySelector('.toolbar .stat');
+          var ns = doc.querySelector('#log-panel-run .toolbar .stat');
+          var cs = document.querySelector('#log-panel-run .toolbar .stat');
           if (ns && cs) cs.textContent = ns.textContent;
-          var np = doc.querySelector('.pager');
-          var cp = document.querySelector('.pager');
+          var np = doc.querySelector('#log-panel-run .pager');
+          var cp = document.querySelector('#log-panel-run .pager');
           if (np && cp) cp.outerHTML = np.outerHTML;
         })
         .catch(function () { /* 忽略瞬时网络错误 */ });
@@ -137,7 +147,7 @@
     function start() { if (!timer) timer = setInterval(refreshLog, AUTO_MS); }
     function stop() { if (timer) { clearInterval(timer); timer = null; } }
     var cb = document.getElementById('auto-refresh');
-    if (cb) {
+    if (cb && '{{ active_log_tab }}' === 'run') {
       cb.addEventListener('change', function () { cb.checked ? start() : stop(); });
       if (cb.checked) start();  // 默认开启
     }
