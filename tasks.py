@@ -29,7 +29,8 @@ from db import (
     init_db, add_or_update_ip, update_validation, delete_ip,
     get_all_ips, log_daily, update_live_status, delete_live_bad,
     delete_hotel_roots_without_channels, get_hotel_channels, get_ips_export_valid,
-    get_stream_check_ips, health_score,
+    get_stream_check_ips, health_score, channel_fingerprint,
+    set_hotel_fingerprint, replace_hotel_channels, hotel_group_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -246,9 +247,15 @@ def _scrape_nonmulticast(src, pairs, province_kw, timeout, today, found_valid, h
                 continue
 
             logger.info(f'[scrape][{src["name"]}] {ip}:{port} 通过 {matched_src} 匹配到 {len(valid_channels)} 个有效频道')
+            # 指纹用完整频道表算（明细只存前20条有效频道，指纹不受截断影响）：
+            # 频道表完全相同的酒店同指纹，面板按指纹归组、切换不跨指纹
+            fp, ch_count = channel_fingerprint(
+                [(ch_name, _norm_channel_url(ch_url, ip, port))
+                 for ch_name, ch_url in channels])
             dev_url = f'http://{ip}:{port}/'
             add_or_update_ip(ip, port, province_kw, '', dev_url, 0, today, geo, isp,
-                             type=stype, source_name=matched_src)
+                             type=stype, source_name=matched_src,
+                             fingerprint=fp, channel_count=ch_count)
             log_daily(today, ip, port, province_kw, 'valid', None)
             found_valid.append(dev_url)
 
@@ -271,21 +278,107 @@ def _scrape_nonmulticast(src, pairs, province_kw, timeout, today, found_valid, h
         found_valid.append(dev_url)
 
 
-def _resolve_validate_url(r):
-    """酒店设备根记录没有可播放 URL，随机抽取一条频道用于验证。
+def _resolve_validate_urls(r, sample=3):
+    """酒店根记录抽最多 sample 条频道验证（取多数判定，单条挂不误判整家）。
 
-    优先抽有效频道；若设备当前所有频道都已失效（valid_only 返回空），
-    退而求其次抽样任意频道（含曾失效）去探测，确保整台设备仍被检测，
-    不会被静默排除。"""
+    优先抽有效频道；若设备当前所有频道都已失效，退而抽任意频道
+    （含曾失效）去探测，确保整台设备仍被检测。非酒店返回自身一条。
+    返回 [(url, channel_id), ...]。
+    """
     if r.get('type') == '酒店' and not r.get('channel'):
         channels = get_hotel_channels(r['ip'], r['port'], valid_only=True)
         if not channels:
             channels = get_hotel_channels(r['ip'], r['port'], valid_only=False)
         if channels:
-            ch = random.choice(channels)
-            return ch['play_url'], ch['id']
-        return None, None
-    return r['play_url'], r['id']
+            picked = random.sample(channels, min(sample, len(channels)))
+            return [(ch['play_url'], ch['id']) for ch in picked]
+        return []
+    return [(r['play_url'], r['id'])]
+
+
+def _resolve_validate_url(r):
+    """兼容旧调用：返回抽样第一条 (url, id)，无则 (None, None)。"""
+    urls = _resolve_validate_urls(r, sample=1)
+    return urls[0] if urls else (None, None)
+
+
+def _majority_ok(results):
+    """抽样多数判定：results=[(ok, speed), ...] -> (ok, speed)。
+    1/3 挂判坏、2/3 好判好；1/2 平局有存活证据判好。speed 取好样本最快。"""
+    oks = [speed for ok, speed in results if ok]
+    if not oks:
+        return False, None
+    speeds = [s for s in oks if s]
+    ok = len(oks) * 2 >= len(results)
+    return ok, (min(speeds) if ok and speeds else None)
+
+
+def _aggregate_measure(results):
+    """断流检测抽样聚合：状态取严重程度中位数（valid<slow<broken）。"""
+    if not results:
+        return {'status': 'broken', 'speed_ms': None, 'kbps': None}
+    sev = {'valid': 0, 'slow': 1, 'broken': 2}
+    ordered = sorted(results, key=lambda m: sev.get(m.get('status'), 2))
+    status = ordered[len(ordered) // 2].get('status', 'broken')
+    speeds = [m['speed_ms'] for m in results
+              if m.get('status') == 'valid' and m.get('speed_ms')]
+    kbps = sorted(m['kbps'] for m in results if m.get('kbps'))
+    return {'status': status,
+            'speed_ms': min(speeds) if speeds else None,
+            'kbps': kbps[len(kbps) // 2] if kbps else None}
+
+
+def _refresh_hotel_lineups(ips, timeout):
+    """验证时顺带刷新酒店频道表与指纹：接口可达才更新，失败无副作用。
+
+    指纹变了 = 频道表换了：同步频道明细（上限50条）、日志记录换组，
+    面板分组随新指纹走，已选按已选 ip 的新指纹自动迁移到新组。
+    返回成功刷新的酒店数。
+    """
+    roots = [r for r in ips if r.get('type') == '酒店' and not r.get('channel')]
+    if not roots:
+        return 0
+    try:
+        cp = load_config()
+        hotel_sources = [s for s in get_sources(cp)
+                         if s.get('enabled', True) and s['type'] == '酒店']
+    except Exception as e:
+        logger.warning(f'[hotel] 读取酒店来源配置失败，跳过频道表刷新: {e}')
+        return 0
+    if not hotel_sources:
+        return 0
+    today = _today()
+    refreshed = 0
+    for r in roots:
+        ip, port = r['ip'], r['port']
+        try:
+            matched_src, channels = probe_hotel_channels(
+                ip, port, hotel_sources, min(timeout, 5))
+        except Exception as e:
+            logger.warning(f'[hotel] {ip}:{port} 频道表刷新探测异常，保留旧表: {e}')
+            continue
+        if not matched_src or not channels:
+            continue  # 接口不可达/无频道：保留旧频道表与指纹，不误判
+        norm = [(name, _norm_channel_url(url, ip, port))
+                for name, url in channels]
+        fp, count = channel_fingerprint(norm)
+        if not fp:
+            continue
+        old = set_hotel_fingerprint(ip, port, fp, count, matched_src)
+        refreshed += 1
+        if old and old != fp:
+            n = replace_hotel_channels(
+                ip, port, r.get('region') or '', r.get('geo') or '',
+                r.get('isp') or '', matched_src,
+                [(name, url) for name, url in norm if url], today)
+            logger.warning(
+                f'[hotel] {ip}:{port} 频道表已变化，指纹 {old[:8]}→{fp[:8]}，'
+                f'分组 {hotel_group_name(old)}→{hotel_group_name(fp)}，'
+                f'同步频道明细 {n} 条（共 {count} 个频道）')
+        elif not old:
+            logger.info(f'[hotel] {ip}:{port} 补算频道表指纹 {fp[:8]}'
+                        f'（{count} 个频道，分组 {hotel_group_name(fp)}）')
+    return refreshed
 
 
 def _run_validate():
@@ -298,22 +391,37 @@ def _run_validate():
         logger.warning('[validate] 无存档 IP，跳过')
         return
 
-    # 酒店根记录不直接验证，改验证其随机一条频道
-    validate_items = []
-    for r in ips:
-        url, ch_id = _resolve_validate_url(r)
-        if url:
-            validate_items.append((r, url, ch_id))
+    # 顺带刷新酒店频道表/指纹（接口可达才更新），刷新后重读存档
+    if _refresh_hotel_lineups(ips, timeout):
+        ips = get_all_ips()
 
-    urls = [item[1] for item in validate_items]
-    results = run_async(validate_batch(urls, timeout=timeout))
+    # 酒店根记录抽最多3条频道验证取多数；其它记录验自身
+    validate_items = []  # [(r, [(url, ch_id), ...]), ...]
+    for r in ips:
+        urls = _resolve_validate_urls(r)
+        if urls:
+            validate_items.append((r, urls))
+
+    flat = [(i, url) for i, (r, urls) in enumerate(validate_items)
+            for url, _ in urls]
+    results = run_async(validate_batch([url for _, url in flat], timeout=timeout))
+    by_item = {}
+    for (i, _url), res in zip(flat, results):
+        by_item.setdefault(i, []).append(res)
 
     to_delete = []
-    for (r, url, ch_id), (ok, speed) in zip(validate_items, results):
+    for i, (r, urls) in enumerate(validate_items):
+        item_results = by_item.get(i, [])
+        # 抽到的频道明细各自更新状态
+        for (url, ch_id), (ch_ok, ch_speed) in zip(urls, item_results):
+            if ch_id and ch_id != r['id']:
+                update_validation(ch_id, 'valid' if ch_ok else 'invalid',
+                                  ch_speed if ch_ok else None,
+                                  0 if ch_ok else r['consecutive_fails'], today)
+        ok, speed = _majority_ok(item_results)
+        url = urls[0][0]
         if ok:
             update_validation(r['id'], 'valid', speed, 0, today)
-            if ch_id:
-                update_validation(ch_id, 'valid', speed, 0, today)
             log_daily(today, r['ip'], r['port'], r['region'], 'valid', speed)
         else:
             # 连续失效按天计数：同一天多轮验证只计一次，
@@ -322,9 +430,6 @@ def _run_validate():
                 fails = r['consecutive_fails']
             else:
                 fails = r['consecutive_fails'] + 1
-            if ch_id and ch_id != r['id']:
-                # 酒店根失败同步频道状态（此前只在成功时同步）
-                update_validation(ch_id, 'invalid', None, fails, today)
             if fails >= 3:
                 to_delete.append(r['id'])
                 log_daily(today, r['ip'], r['port'], r['region'], 'deleted', None)
@@ -338,9 +443,10 @@ def _run_validate():
     archive_snapshot()
 
 
+
 def _run_stream_check():
     """断流/卡顿检测：对首页当前地址列表中的有效地址持续拉流测速，标注 有效/断流/卡顿。
-    酒店设备根记录改测其随机一条有效频道；不单独检测酒店频道明细，避免工作量膨胀。"""
+    酒店设备根记录抽最多3条有效频道实测取中位状态；不逐条检测频道明细，避免膨胀。"""
     init_db()
     cp = load_config()
     timeout = cp.getint('general', 'validate_timeout', fallback=8)
@@ -353,36 +459,42 @@ def _run_stream_check():
         logger.warning('[streamcheck] 无有效地址，跳过')
         return 0, 0, 0
 
-    check_items = []
+    check_items = []  # [(r, [(url, ch_id), ...]), ...]
     for r in ips:
-        url, ch_id = _resolve_validate_url(r)
-        if url:
-            check_items.append((r, url, ch_id))
+        urls = _resolve_validate_urls(r)
+        if urls:
+            check_items.append((r, urls))
 
-    urls = [item[1] for item in check_items]
+    flat = [(i, url) for i, (r, urls) in enumerate(check_items)
+            for url, _ in urls]
     results = run_async(
-        measure_batch(urls, timeout=timeout, window=window, slow_kbps=slow_kbps,
-                      stall_seconds=stall_seconds)
+        measure_batch([url for _, url in flat], timeout=timeout, window=window,
+                      slow_kbps=slow_kbps, stall_seconds=stall_seconds)
     )
+    by_item = {}
+    for (i, _url), res in zip(flat, results):
+        by_item.setdefault(i, []).append(res)
+
     valid_n = broken_n = slow_n = 0
-    for (r, url, ch_id), m in zip(check_items, results):
-        status = m['status']
-        speed = m['speed_ms']
-        kbps = m['kbps']
-        # 更新被解析的记录本身：酒店根记录也在这里更新，
-        # 否则设备列表里该酒店设备会一直显示「未检测」。
-        update_live_status(r['id'], status, speed, kbps, today)
-        # 若本次解析到的是某条频道明细（酒店根记录随机抽样到频道），同步更新该频道
-        if ch_id and ch_id != r['id']:
-            update_live_status(ch_id, status, speed, kbps, today)
-        if status == 'valid':
+    for i, (r, urls) in enumerate(check_items):
+        item_results = by_item.get(i, [])
+        for (url, ch_id), m in zip(urls, item_results):
+            if ch_id and ch_id != r['id']:
+                update_live_status(ch_id, m['status'], m['speed_ms'],
+                                   m['kbps'], today)
+        agg = _aggregate_measure(item_results)
+        # 酒店根记录也更新聚合状态，否则设备列表一直显示「未检测」
+        update_live_status(r['id'], agg['status'], agg['speed_ms'],
+                           agg['kbps'], today)
+        if agg['status'] == 'valid':
             valid_n += 1
-        elif status == 'slow':
+        elif agg['status'] == 'slow':
             slow_n += 1
         else:
             broken_n += 1
     logger.info(f'[streamcheck] 完成：{valid_n} 条正常，{broken_n} 条断流，{slow_n} 条卡顿')
     return valid_n, broken_n, slow_n
+
 
 
 def _run_cleanup():

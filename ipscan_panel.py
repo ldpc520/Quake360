@@ -299,6 +299,32 @@ def group_key(name):
     return raw
 
 
+# ── 酒店频道表指纹分组（v1.2.8）──
+# 酒店频道表完全相同的同指纹归一组（酒店组-<指纹短码>），自动切换只在
+# 同指纹组内切、节目不错位；不同指纹绝不合并；无指纹（非酒店/未采集到
+# 频道表）保持原分组（省份+运营商或原名）。节点 ip:port 在酒店库中查指纹。
+_fp_cache = {'stamp': None, 'map': {}}
+
+
+def _hotel_fp_map():
+    try:
+        import db as _db
+        stamp = None
+        if os.path.exists(_db.DB_PATH):
+            st = os.stat(_db.DB_PATH)
+            stamp = (st.st_mtime_ns, st.st_size)
+        if _fp_cache['stamp'] != stamp:
+            _fp_cache['map'] = _db.get_hotel_fingerprint_map() if stamp else {}
+            _fp_cache['stamp'] = stamp
+        return _fp_cache['map']
+    except Exception:
+        return {}
+
+
+def _is_hotel_group(group):
+    return str(group or '').startswith('酒店组-')
+
+
 # ── 收集所有节点 ──
 def collect_nodes():
     udp_nodes = []
@@ -325,12 +351,24 @@ def collect_nodes():
                 c = open(f, encoding='utf-8').read().strip()
                 if c:
                     parts = c.split(':', 1)
-                    hls_nodes.append({
+                    node = {
                         'name': name, 'group': group_key(name),
                         'ip_port': c, 'type': 'hls', 'task_id': tid,
                         'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
                         'path': info.get('path', '').lstrip('/'),
-                    })
+                    }
+                    fpinfo = _hotel_fp_map().get(c)
+                    if fpinfo:
+                        node.update({
+                            'group': fpinfo['group'],
+                            'hotel_group': True,
+                            'fingerprint': fpinfo['fingerprint'],
+                            'channel_count': fpinfo.get('channel_count'),
+                            'hotel_label': (fpinfo.get('geo')
+                                            or fpinfo.get('source_name')
+                                            or fpinfo.get('region') or ''),
+                        })
+                    hls_nodes.append(node)
     return udp_nodes, hls_nodes
 
 def get_groups(nodes):
@@ -343,21 +381,6 @@ def get_groups(nodes):
             seen.add(g)
             groups.append(g)
     return groups
-
-def get_hls_groups(hls_nodes):
-    """HLS: 按 path 去重后编号，相同 path 的归到同一组（酒店1、酒店2...）"""
-    path_order = []
-    seen = set()
-    for n in hls_nodes:
-        p = n['path']
-        if p not in seen:
-            seen.add(p)
-            path_order.append(p)
-    groups = []
-    for i, p in enumerate(path_order):
-        gname = f'酒店{i+1}'
-        groups.append(gname)
-    return groups, path_order
 
 # ── TCP 测速：连接指定 IP:Port 并返回延迟(ms) ──
 def tcp_ping(ip, port, timeout=3):
@@ -384,6 +407,64 @@ def _safe_filename(name):
 
 
 _IP_PORT_RE = re.compile(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$')
+
+
+def _entry_key(t, group, ip_port):
+    """已选记录的归属分组：HLS 已选 ip 有酒店指纹时归指纹组（旧单家
+    已选据此迁移、指纹变化后自动跟到新组）；否则省份+运营商统一分组。"""
+    if t == 'hls':
+        fpinfo = _hotel_fp_map().get(ip_port)
+        if fpinfo:
+            return fpinfo['group']
+        if _is_hotel_group(group):
+            return group
+    return group_key(group)
+
+
+def _resolve_group(t, group):
+    """外部传入的分组名 -> 当前分组名。
+
+    UDP：旧城市名 -> 省份+运营商统一分组。
+    HLS：指纹组名原样；旧单家/任务名 -> 该节点当前指纹组（节点不在
+    池里时按任务 base_ip 查指纹）；解析不了保持省份+运营商/原名。
+    """
+    clean = re.sub(r'\s+', '', str(group or ''))
+    if t != 'hls':
+        return group_key(clean)
+    if _is_hotel_group(clean):
+        return clean
+    try:
+        _, hls_nodes = collect_nodes()
+    except Exception:
+        hls_nodes = []
+    for n in hls_nodes:
+        if re.sub(r'\s+', '', n['name']) == clean \
+                or group_key(n['name']) == group_key(clean):
+            return n.get('group') or group_key(n['name'])
+    # 节点结果文件已不在时，按扫描任务 base_ip:port 查酒店指纹
+    try:
+        for info in parse_config(CONFIG_FILE):
+            if info.get('type', '').lower() != 'hls':
+                continue
+            name = info.get('name', '')
+            if re.sub(r'\s+', '', name) == clean \
+                    or group_key(name) == group_key(clean):
+                ip_port = f"{info.get('base_ip', '')}:{info.get('port', '')}"
+                fpinfo = _hotel_fp_map().get(ip_port)
+                if fpinfo:
+                    return fpinfo['group']
+                break
+    except Exception:
+        pass
+    return group_key(clean)
+
+
+def _legacy_groups_of(entry):
+    info = entry.get('info') or {}
+    legacy = list(info.get('legacy_groups') or [])
+    if info.get('migrated_from'):
+        legacy.append(info['migrated_from'])
+    return [re.sub(r'\s+', '', str(g)) for g in legacy if g]
 
 
 def _selected_entries(t):
@@ -422,7 +503,7 @@ def _selected_entries(t):
             mtime = os.path.getmtime(txt_path)
         except OSError:
             mtime = 0
-        entries.append({'group': group, 'key': group_key(group),
+        entries.append({'group': group, 'key': _entry_key(t, group, ip_port),
                         'ip_port': ip_port, 'info': info,
                         'txt_path': txt_path,
                         'info_path': info_path if os.path.exists(info_path) else None,
@@ -434,11 +515,13 @@ _migrate_lock = threading.Lock()
 
 
 def migrate_selected(t=None):
-    """旧城市分组已选自动迁移到统一分组（省份+运营商），幂等。
+    """旧分组已选自动迁移到当前分组，幂等。
 
-    多个城市已选冲突时：已有统一分组已选优先保留；否则优先仍在
-    当前节点池的，其次健康分高（历史测速/断流综合），再其次最近选的。
-    迁移后删除旧城市已选文件并记日志。返回迁移记录列表。
+    UDP：旧城市分组 -> 省份+运营商统一分组；HLS：旧单家分组 ->
+    酒店频道表指纹组（按已选 ip 的指纹判定，指纹变化自动跟到新组）。
+    多个旧已选冲突时：已有当前分组已选优先保留；否则优先仍在
+    当前节点池的，其次健康分高，再其次最近选的。迁移后删除旧文件、
+    旧组名记入 legacy_groups 供旧播放地址映射，并记日志。
     """
     types = (t,) if t in ('udp', 'hls') else ('udp', 'hls')
     migrated = []
@@ -479,14 +562,37 @@ def migrate_selected(t=None):
                     with open(os.path.join(DATA_DIR, f'{tt}_{gsafe}.txt'),
                               'w', encoding='utf-8') as f:
                         f.write(winner['ip_port'])
+                    legacy = _legacy_groups_of(winner)
+                    for e in entries:
+                        if e['group'] != key and e['group'] not in legacy:
+                            legacy.append(e['group'])
+                        for g in _legacy_groups_of(e):
+                            if g != key and g not in legacy:
+                                legacy.append(g)
                     info.update({'ip_port': winner['ip_port'], 'id': node_id,
                                  'group': key,
-                                 'migrated_from': winner['group']})
+                                 'migrated_from': winner['group'],
+                                 'legacy_groups': legacy})
                     info.setdefault('time', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
                     with open(os.path.join(DATA_DIR, f'{tt}_{gsafe}_info.json'),
                               'w', encoding='utf-8') as f:
                         json.dump(info, f, ensure_ascii=False)
                 removed = []
+                if unified:
+                    legacy = _legacy_groups_of(winner)
+                    for e in entries:
+                        if e['group'] != key and e['group'] not in legacy:
+                            legacy.append(e['group'])
+                        for g in _legacy_groups_of(e):
+                            if g != key and g not in legacy:
+                                legacy.append(g)
+                    if legacy:
+                        info = dict(winner['info'] or {})
+                        info.update({'group': key, 'legacy_groups': legacy})
+                        gsafe = _safe_filename(key)
+                        with open(os.path.join(DATA_DIR, f'{tt}_{gsafe}_info.json'),
+                                  'w', encoding='utf-8') as f:
+                            json.dump(info, f, ensure_ascii=False)
                 for e in entries:
                     if e['group'] == key:
                         continue
@@ -499,44 +605,50 @@ def migrate_selected(t=None):
                                 pass
                 migrated.append({'type': tt, 'group': key,
                                  'from': removed, 'ip_port': winner['ip_port']})
-                logger.info('[group-migrate] %s 旧分组已选 %s 迁移到统一分组「%s」'
+                logger.info('[group-migrate] %s 旧分组已选 %s 迁移到分组「%s」'
                             '（已选 %s）', tt, removed, key, winner['ip_port'])
     return migrated
+
+
+def _find_selected_entry(t, group):
+    """按当前组名/旧组名（城市名、单家酒店名、旧指纹组）找已选条目。"""
+    clean = re.sub(r'\s+', '', str(group or ''))
+    key = _resolve_group(t, clean)
+    entries = _selected_entries(t)
+    hit = next((e for e in entries if e['group'] == key), None) \
+        or next((e for e in entries if e['key'] == key), None) \
+        or next((e for e in entries if e['group'] == clean), None) \
+        or next((e for e in entries
+                 if clean in _legacy_groups_of(e)
+                 or group_key(clean) in [group_key(g)
+                                         for g in _legacy_groups_of(e)]), None)
+    return key, hit
 
 
 def get_selected_group(t, group):
     """读取某分组选中的节点 ip:port。
 
-    group 可传统一名（广东电信）或旧城市名（广东省梅州市中国电信），
-    都映射到统一分组已选；空格不敏感。未迁移时旧文件直接命中，
-    新地址查不到则触发一次迁移再查。
+    group 可传当前组名（广东电信/酒店组-xxxx）或旧组名（城市名、
+    单家酒店任务名、旧指纹组），都映射到当前分组已选；空格不敏感。
+    只有旧文件时先迁移（冲突选最优），保证新旧地址播同一节点。
     """
-    key = group_key(group)
-    entries = _selected_entries(t)
-    for e in entries:  # 统一分组已选优先
-        if e['group'] == key:
-            return e['ip_port']
-    if any(e['key'] == key for e in entries):
-        # 只有旧城市分组文件：先迁移（冲突时选最优），再返回统一已选，
-        # 保证旧地址与新地址播的是同一个节点
+    key, hit = _find_selected_entry(t, group)
+    if not hit:
+        return None
+    if hit['group'] != hit['key']:
         migrate_selected(t)
-        for e in _selected_entries(t):
-            if e['group'] == key:
-                return e['ip_port']
-    return None
+        _, hit = _find_selected_entry(t, group)
+    return hit['ip_port'] if hit else None
 
 
 def get_selected_group_info(t, group):
-    """读取某分组选中的节点详细信息（group 统一名/旧城市名均可）。"""
-    key = group_key(group)
-    entries = _selected_entries(t)
-    hit = next((e for e in entries if e['group'] == key), None) \
-        or next((e for e in entries if e['key'] == key), None)
+    """读取某分组选中的节点详细信息（当前组名/旧组名均可）。"""
+    key, hit = _find_selected_entry(t, group)
     if not hit:
         return None
     info = dict(hit['info'] or {})
     info.setdefault('ip_port', hit['ip_port'])
-    info['group'] = key
+    info['group'] = hit['key']
     return info
 
 
@@ -577,7 +689,13 @@ def _node_play_url(t, node):
 
 
 def _write_selected(t, group, ip_port, node_id):
-    group = group_key(group)  # 已选一律存统一分组（省份+运营商）
+    # 已选一律存当前分组：HLS 酒店节点存指纹组，其它存省份+运营商统一分组
+    if t == 'hls':
+        fpinfo = _hotel_fp_map().get(ip_port)
+        group = fpinfo['group'] if fpinfo else (
+            group if _is_hotel_group(group) else group_key(group))
+    else:
+        group = group_key(group)
     gsafe = _safe_filename(group)
     with open(os.path.join(DATA_DIR, f'{t}_{gsafe}.txt'), 'w', encoding='utf-8') as f:
         f.write(ip_port)
@@ -733,10 +851,18 @@ def _remove_timeout_enabled():
 
 
 def _clear_selected(t, group):
-    """删除某分组已选记录：统一分组与旧城市分组文件一并清，防迁移复活。"""
-    key = group_key(group)
+    """删除某分组已选记录：当前分组与旧组名文件一并清，防迁移复活。"""
+    clean = re.sub(r'\s+', '', str(group or ''))
+    key = _resolve_group(t, clean)
     if not os.path.isdir(DATA_DIR):
         return
+    doomed_stems = set()
+    for e in _selected_entries(t):
+        if e['key'] == key or e['group'] in (key, clean) \
+                or clean in _legacy_groups_of(e):
+            doomed_stems.add(_safe_filename(e['group']))
+    doomed_stems.add(_safe_filename(key))
+    doomed_stems.add(_safe_filename(clean))
     for fn in os.listdir(DATA_DIR):
         if not fn.startswith(f'{t}_'):
             continue
@@ -745,7 +871,8 @@ def _clear_selected(t, group):
         if stem is None:
             continue
         stem_clean = re.sub(r'\s+', '', stem)
-        if stem_clean == key or group_key(stem_clean) == key:
+        if stem in doomed_stems or stem_clean in (key, clean) \
+                or group_key(stem_clean) == key:
             try:
                 os.remove(os.path.join(DATA_DIR, fn))
             except OSError:
@@ -970,12 +1097,23 @@ def panel():
     sel_hls = get_all_selected('hls')
     sel_info_udp = get_all_selected_info('udp')
     sel_info_hls = get_all_selected_info('hls')
+    # 酒店指纹组展示信息：组名 -> 几家酒店/频道数（组名本身保持稳定）
+    hls_group_meta = {}
+    for g in hls_groups:
+        members = [n for n in hls_nodes if n.get('group') == g and n.get('hotel_group')]
+        if members:
+            hotels = len({n['ip_port'] for n in members})
+            channels = max((n.get('channel_count') or 0) for n in members)
+            label = f'{g} · {hotels}家酒店' + (f' · {channels}频道' if channels else '')
+            hls_group_meta[g] = {'label': label, 'hotels': hotels,
+                                 'channels': channels}
 
     body = render_template_string(PANEL_HTML,
         udp_nodes=udp_nodes, hls_nodes=hls_nodes,
         udp_groups=udp_groups, hls_groups=hls_groups,
         sel_udp=sel_udp, sel_hls=sel_hls,
         sel_info_udp=sel_info_udp, sel_info_hls=sel_info_hls,
+        hls_group_meta=hls_group_meta,
         logged_in=_is_logged_in(), host=request.host)
     switches = recent_switches(5)
     if switches:
@@ -1302,9 +1440,12 @@ def api_select():
     # （旧前端传城市名也接受，映射到统一分组），防任意写 ip:port
     udp_nodes, hls_nodes = collect_nodes()
     nodes = udp_nodes if t == 'udp' else hls_nodes
+    clean_group = re.sub(r'\s+', '', group or '')
     node = next((n for n in nodes
                  if n['ip_port'] == ip_port
-                 and (n.get('group') or group_key(n['name'])) == group_key(group)), None)
+                 and ((n.get('group') or group_key(n['name'])) in
+                      (clean_group, _resolve_group(t, clean_group))
+                      or re.sub(r'\s+', '', n['name']) == clean_group)), None)
     if not node:
         return jsonify(ok=False, error='节点不存在或分组不匹配'), 400
     group = node.get('group') or group_key(node['name'])
@@ -1327,8 +1468,8 @@ def api_clear():
     group = request.args.get('group', '')
     if t not in ('udp', 'hls'):
         return jsonify(ok=False, error='invalid type'), 400
-    group = group_key(group)
-    _clear_selected(t, group)  # 统一分组 + 旧城市分组文件一并清
+    group = _resolve_group(t, group)
+    _clear_selected(t, group)  # 当前分组 + 旧组名文件一并清
     return jsonify(ok=True, type=t, group=group)
 
 # ── API: 节点测速（单个） ──
@@ -2234,6 +2375,7 @@ var selUdp = {{ sel_udp|tojson|safe }};
 var selHls = {{ sel_hls|tojson|safe }};
 var selInfoUdp = {{ sel_info_udp|tojson|safe }};
 var selInfoHls = {{ sel_info_hls|tojson|safe }};
+var hlsGroupMeta = {{ hls_group_meta|tojson|safe }};
 var host = '{{ host }}';
 var loggedIn = {{ 'true' if logged_in else 'false' }};
 var ct = 'udp';
@@ -2248,6 +2390,7 @@ function nodesFor(tt){return tt==='udp'?udpNodes:hlsNodes}
 function groupsFor(tt){return tt==='udp'?udpGroups:hlsGroups}
 function selFor(tt){return tt==='udp'?selUdp:selHls}
 function selInfoFor(tt){return tt==='udp'?selInfoUdp:selInfoHls}
+function groupLabel(g){return (ct==='hls' && hlsGroupMeta[g]) ? hlsGroupMeta[g].label : g}
 
 function switchTab(t){
   ct = t;
@@ -2274,7 +2417,7 @@ function buildSubTabs(){
     for (var j=0;j<allNodes.length;j++){ if ((allNodes[j].group||allNodes[j].name) === g) cnt++; }
     var cls = (subTab === g) ? ' active' : '';
     if (selObj[g]) cls += ' has-sel';
-    h += '<button class="subtab'+cls+'" onclick="switchSubTab(\''+g.replace(/'/g,"\\'")+'\')">'+g+'<span class="cnt2">('+cnt+')</span></button>';
+    h += '<button class="subtab'+cls+'" onclick="switchSubTab(\''+g.replace(/'/g,"\\'")+'\')">'+groupLabel(g)+'<span class="cnt2">('+cnt+')</span></button>';
   }
   $('subtabs').innerHTML = h;
 }
@@ -2392,7 +2535,7 @@ function renderBars(){
     h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
     h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap">';
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
-    h += '<div class="gname" style="font-weight:600;color:var(--accent2);font-size:13px;word-break:break-all;min-width:0">'+g+'</div>';
+    h += '<div class="gname" style="font-weight:600;color:var(--accent2);font-size:13px;word-break:break-all;min-width:0">'+groupLabel(g)+'</div>';
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
     h += '<div class="gbtns" style="display:flex;gap:8px;flex-wrap:wrap;max-width:100%">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
@@ -2439,7 +2582,8 @@ function renderList(){
       h += '<div class="nc'+(isSel?' sel':'')+'" onclick="pick(\''+n.ip_port+'\')">';
       h += '<div class="ni"><div class="name">'+n.name+'</div>';
       h += '<div class="ip">'+n.ip_port+'</div>';
-      if (ngroup !== n.name) h += '<div class="extra">分组: '+ngroup+'</div>';
+      if (n.hotel_group) h += '<div class="extra">酒店指纹组: '+groupLabel(ngroup)+(n.hotel_label && n.hotel_label !== n.name ? ' · 归属: '+n.hotel_label : '')+'</div>';
+      else if (ngroup !== n.name) h += '<div class="extra">分组: '+ngroup+'</div>';
       if (n.multicast) h += '<div class="extra">组播: '+n.multicast+'</div>';
       if (n.path) h += '<div class="extra">路径: '+n.path+'</div>';
       h += '</div>';

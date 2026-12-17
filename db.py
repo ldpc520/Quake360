@@ -1,7 +1,10 @@
 """SQLite 数据库：管理采集到的有效 IP、每日验证日志、连续失效删除与历史存档。"""
+import hashlib
 import os
+import re
 import sqlite3
 import threading
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, 'data')
@@ -50,13 +53,16 @@ def init_db():
             source_port INTEGER,
             source_name TEXT,
             last_fail_date TEXT,
+            fingerprint TEXT,
+            channel_count INTEGER,
             UNIQUE(ip, port, region, channel)
         )''')
         # 旧库兼容：补充新增列（重复执行忽略报错）
         for col in ('live_status TEXT', 'live_checked TEXT', 'live_kbps REAL',
                     'geo TEXT', 'isp TEXT', 'type TEXT', 'channel TEXT',
                     'source_ip TEXT', 'source_port INTEGER', 'source_name TEXT',
-                    'last_fail_date TEXT'):
+                    'last_fail_date TEXT', 'fingerprint TEXT',
+                    'channel_count INTEGER'):
             try:
                 c.execute(f'ALTER TABLE ips ADD COLUMN {col}')
             except sqlite3.OperationalError:
@@ -70,6 +76,7 @@ def init_db():
             GROUP BY ip, port, region, COALESCE(channel, ''))''')
         c.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_ips_unique_channel
                      ON ips(ip, port, region, COALESCE(channel, ''))''')
+        _backfill_hotel_fingerprints(c)
         c.execute('''CREATE TABLE IF NOT EXISTS daily_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             log_date TEXT,
@@ -144,24 +151,26 @@ def _migrate_ips_unique(c):
         live_status TEXT, live_checked TEXT, live_kbps REAL,
         geo TEXT, isp TEXT, type TEXT DEFAULT '组播',
         channel TEXT, source_ip TEXT, source_port INTEGER, source_name TEXT,
-        last_fail_date TEXT,
+        last_fail_date TEXT, fingerprint TEXT, channel_count INTEGER,
         UNIQUE(ip, port, region, channel)
     )''')
     c.execute('''INSERT OR IGNORE INTO ips_new
         (id, ip, port, region, multicast, play_url, status, speed_ms, consecutive_fails,
          first_seen, last_seen, last_checked, live_status, live_checked, live_kbps,
-         geo, isp, type, channel, source_ip, source_port, source_name, last_fail_date)
+         geo, isp, type, channel, source_ip, source_port, source_name, last_fail_date,
+         fingerprint, channel_count)
         SELECT id, ip, port, region, multicast, play_url, status, speed_ms, consecutive_fails,
          first_seen, last_seen, last_checked, live_status, live_checked, live_kbps,
          geo, isp, COALESCE(type, '组播'), channel, source_ip, source_port, source_name,
-         last_fail_date
+         last_fail_date, fingerprint, channel_count
         FROM ips''')
     c.execute('DROP TABLE ips')
     c.execute('ALTER TABLE ips_new RENAME TO ips')
 
 
 def add_or_update_ip(ip, port, region, multicast, play_url, speed, today, geo='', isp='',
-                      type='组播', channel=None, source_ip=None, source_port=None, source_name=None):
+                      type='组播', channel=None, source_ip=None, source_port=None, source_name=None,
+                      fingerprint=None, channel_count=None):
     """新增或更新一条有效 IP。若此前失效，恢复为有效并清零连续失效计数。
     geo/isp 为该 IP 的归属地与运营商（采集时从 Quake 资产提取）。
     type 为来源类型（组播/酒店/直播代理/代理）；
@@ -173,15 +182,19 @@ def add_or_update_ip(ip, port, region, multicast, play_url, speed, today, geo=''
         row = c.fetchone()
         if row:
             c.execute('''UPDATE ips SET status='valid', speed_ms=?, consecutive_fails=0, last_fail_date=NULL,
-                        last_seen=?, last_checked=?, geo=?, isp=?, type=?, channel=?, source_ip=?, source_port=?, source_name=?
+                        last_seen=?, last_checked=?, geo=?, isp=?, type=?, channel=?, source_ip=?, source_port=?, source_name=?,
+                        fingerprint=COALESCE(?, fingerprint),
+                        channel_count=COALESCE(?, channel_count)
                         WHERE id=?''',
-                      (speed, today, today, geo, isp, type, channel, source_ip, source_port, source_name, row['id']))
+                      (speed, today, today, geo, isp, type, channel, source_ip, source_port, source_name,
+                       fingerprint, channel_count, row['id']))
         else:
             c.execute('''INSERT INTO ips
-                (ip,port,region,multicast,play_url,status,speed_ms,consecutive_fails,first_seen,last_seen,last_checked,geo,isp,type,channel,source_ip,source_port,source_name)
-                VALUES (?,?,?,?,?,'valid',?,0,?,?,?,?,?,?,?,?,?,?)''',
+                (ip,port,region,multicast,play_url,status,speed_ms,consecutive_fails,first_seen,last_seen,last_checked,geo,isp,type,channel,source_ip,source_port,source_name,fingerprint,channel_count)
+                VALUES (?,?,?,?,?,'valid',?,0,?,?,?,?,?,?,?,?,?,?,?,?)''',
                       (ip, port, region, multicast, play_url, speed, today, today, today,
-                       geo, isp, type, channel, source_ip, source_port, source_name))
+                       geo, isp, type, channel, source_ip, source_port, source_name,
+                       fingerprint, channel_count))
         conn.commit()
 
 
@@ -414,6 +427,151 @@ def get_hotel_channels(ip, port, valid_only=True):
         sql = 'SELECT * FROM ips WHERE ' + ' AND '.join(wheres)
         c.execute(sql, params)
         return [dict(r) for r in c.fetchall()]
+
+
+
+# ── 酒店频道表指纹（v1.2.8）──
+# 酒店每家频道表不同，同 ID 不同 IP 播的节目可能不一样，不能按地区合并；
+# 但频道表完全相同的酒店可安全合并：指纹 = 归一化(频道名+播放路径)排序去重后哈希，
+# 去掉 ip:port 差异与易变鉴权参数，顺序/IP 不同不影响指纹，节目表不同指纹必不同。
+_VOLATILE_QUERY_KEYS = {
+    'token', 'auth', 'authid', 'key', 'sign', 'signature', 'timestamp',
+    'ts', 'expires', 'expire', 'session', 'sid', 'nonce', 'random',
+}
+
+
+def normalize_channel_path(url):
+    """播放地址 -> 与 ip:port 无关的路径（path+排序后 query，去易变鉴权参数）。"""
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    u = urlparse(raw)
+    path = unquote(u.path or '')
+    if not u.scheme and not path.startswith('/'):
+        # 相对地址无 scheme 时 urlparse 把整串放 path；含 ? 的已拆到 query
+        path = '/' + path
+    path = re.sub(r'/+', '/', path)
+    pairs = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True)
+             if k.lower() not in _VOLATILE_QUERY_KEYS]
+    pairs.sort()
+    if pairs:
+        path += '?' + urlencode(pairs)
+    return path
+
+
+def normalize_channel_name(name):
+    return re.sub(r'\s+', '', str(name or '')).casefold()
+
+
+def channel_fingerprint(channels):
+    """channels: [(频道名, 播放地址), ...] -> (指纹hex, 频道数)；无有效频道返回 (None, 0)。"""
+    lines = set()
+    for name, url in channels or []:
+        n = normalize_channel_name(name)
+        path = normalize_channel_path(url)
+        if n and path and path != '/':
+            lines.add(f'{n}\t{path}')
+    if not lines:
+        return None, 0
+    digest = hashlib.sha256('\n'.join(sorted(lines)).encode('utf-8')).hexdigest()
+    return digest, len(lines)
+
+
+def hotel_group_name(fingerprint):
+    """指纹 -> 面板分组名（稳定不变，频道数不进组名，刷新频道表不换地址）。"""
+    if not fingerprint:
+        return None
+    return f'酒店组-{str(fingerprint)[:8]}'
+
+
+def _backfill_hotel_fingerprints(c):
+    """旧酒店根记录无指纹时，用已有频道明细补算（init_db 迁移时调用）。"""
+    roots = c.execute("""SELECT id, ip, port FROM ips
+                         WHERE type='酒店' AND channel IS NULL
+                           AND (fingerprint IS NULL OR fingerprint='')""").fetchall()
+    for root in roots:
+        rows = c.execute("""SELECT channel, play_url FROM ips
+                            WHERE ip=? AND port=? AND type='酒店'
+                              AND channel IS NOT NULL""",
+                         (root['ip'], root['port'])).fetchall()
+        fp, count = channel_fingerprint(
+            [(r['channel'], r['play_url']) for r in rows])
+        if fp:
+            c.execute('UPDATE ips SET fingerprint=?, channel_count=? WHERE id=?',
+                      (fp, count, root['id']))
+
+
+def get_hotel_fingerprint_map():
+    """{ip:port: {fingerprint, channel_count, group, geo, isp, source_name, region}}
+    仅含已有指纹的酒店根记录，供节点面板按指纹归组。"""
+    with _lock, _conn() as conn:
+        c = conn.cursor()
+        try:
+            rows = c.execute("""SELECT ip, port, fingerprint, channel_count,
+                                       geo, isp, source_name, region FROM ips
+                                WHERE type='酒店' AND channel IS NULL
+                                  AND fingerprint IS NOT NULL AND fingerprint != ''""").fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {f"{r['ip']}:{r['port']}": {
+                    'fingerprint': r['fingerprint'],
+                    'channel_count': r['channel_count'],
+                    'group': hotel_group_name(r['fingerprint']),
+                    'geo': r['geo'], 'isp': r['isp'],
+                    'source_name': r['source_name'], 'region': r['region'],
+                } for r in rows}
+
+
+def set_hotel_fingerprint(ip, port, fingerprint, channel_count, source_name=None):
+    """更新酒店根记录指纹/频道数（采集与验证刷新时调用）。返回旧指纹。"""
+    with _lock, _conn() as conn:
+        c = conn.cursor()
+        row = c.execute("""SELECT fingerprint FROM ips WHERE ip=? AND port=?
+                           AND type='酒店' AND channel IS NULL""",
+                        (ip, port)).fetchone()
+        if not row:
+            return None
+        old = row['fingerprint']
+        if source_name:
+            c.execute("""UPDATE ips SET fingerprint=?, channel_count=?, source_name=?
+                         WHERE ip=? AND port=? AND type='酒店' AND channel IS NULL""",
+                      (fingerprint, channel_count, source_name, ip, port))
+        else:
+            c.execute("""UPDATE ips SET fingerprint=?, channel_count=?
+                         WHERE ip=? AND port=? AND type='酒店' AND channel IS NULL""",
+                      (fingerprint, channel_count, ip, port))
+        conn.commit()
+        return old
+
+
+def replace_hotel_channels(ip, port, region, geo, isp, source_name,
+                           channels, today, cap=50):
+    """频道表指纹变化时同步频道明细：删旧明细，写入新表（最多 cap 条防膨胀）。
+
+    channels: [(频道名, 完整播放地址), ...]。新明细 status=valid，
+    随后的验证轮次会逐条复测。返回写入条数。
+    """
+    with _lock, _conn() as conn:
+        c = conn.cursor()
+        c.execute("""DELETE FROM ips WHERE ip=? AND port=?
+                     AND type='酒店' AND channel IS NOT NULL""", (ip, port))
+        seen = set()
+        n = 0
+        for name, url in channels or []:
+            if n >= cap:
+                break
+            if not name or not url or name in seen:
+                continue
+            seen.add(name)
+            c.execute("""INSERT OR IGNORE INTO ips
+                (ip,port,region,multicast,play_url,status,speed_ms,consecutive_fails,
+                 first_seen,last_seen,last_checked,geo,isp,type,channel,source_ip,source_port,source_name)
+                VALUES (?,?,?,'',?,'valid',0,0,?,?,?,?,?,'酒店',?,?,?,?)""",
+                      (ip, port, region, url, today, today, today,
+                       geo, isp, name, ip, port, source_name))
+            n += c.rowcount
+        conn.commit()
+        return n
 
 
 def log_daily(log_date, ip, port, region, status, speed):
