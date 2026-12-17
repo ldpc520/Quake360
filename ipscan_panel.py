@@ -249,6 +249,56 @@ def import_task_from_play_url(play_url, name=''):
     save_tasks_to_config(tasks)
     return True, f'已导入扫描任务 Task{nidx}（{fields["name"]}）'
 
+# ── 分组归并：按省份+运营商统一分组（v1.2.7）──
+# 组播ID 本就是按省份+运营商一套（如广东各市电信共用广东电信.txt），
+# 分组按城市分会导致播放器整套地址随城市分组失效而要重搞；统一后
+# 播放地址 /udp/广东电信/239... 稳定不变，自动切换在全省池挑最快。
+# 扫描任务本身不改名（仍是城市名），只是节点面板分组归并；
+# 解析不出省份+运营商的保持原分组名，不合并、不丢节点。
+_PROVINCES = (
+    '内蒙古', '黑龙江', '新疆', '西藏', '宁夏', '广西',
+    '北京', '天津', '上海', '重庆', '河北', '山西', '辽宁', '吉林',
+    '江苏', '浙江', '安徽', '福建', '江西', '山东', '河南', '湖北',
+    '湖南', '广东', '海南', '四川', '贵州', '云南', '陕西', '甘肃',
+    '青海', '台湾', '香港', '澳门',
+)
+# 运营商识别（含「中国」前缀写法），长词在前
+_OPERATORS = (
+    ('中国电信', '电信'), ('电信', '电信'),
+    ('中国联通', '联通'), ('联通', '联通'),
+    ('中国移动', '移动'), ('移动', '移动'),
+    ('中国广电', '广电'), ('广电', '广电'),
+    ('中国铁通', '铁通'), ('铁通', '铁通'),
+)
+
+
+def group_key(name):
+    """任务/分组名 -> 统一分组名（省份+运营商）。
+
+    广东省梅州市中国电信 / 广东梅州电信 / 广东省中国电信 -> 广东电信；
+    四川省成都市中国电信 -> 四川电信；内蒙古呼和浩特中国联通 -> 内蒙古联通。
+    解析不了（无省份开头或运营商不在结尾）的保持原名（去空格）。
+    """
+    raw = re.sub(r'\s+', '', str(name or ''))
+    if not raw:
+        return raw
+    province = next((p for p in _PROVINCES if raw.startswith(p)), None)
+    if not province:
+        return raw
+    rest = raw[len(province):]
+    # 去省/市/自治区等后缀（广西壮族自治区、宁夏回族自治区、新疆维吾尔自治区…）
+    rest = re.sub(r'^(?:壮族|回族|维吾尔)?自治区', '', rest)
+    rest = re.sub(r'^[省市]', '', rest)
+    if not rest:
+        return raw
+    # 运营商须在结尾（允许尾随数字/字母，如 广东电信1），防误合并
+    for token, short in _OPERATORS:
+        m = re.search(re.escape(token) + r'[0-9A-Za-z]*$', rest)
+        if m:
+            return province + short
+    return raw
+
+
 # ── 收集所有节点 ──
 def collect_nodes():
     udp_nodes = []
@@ -264,7 +314,8 @@ def collect_nodes():
                 if c:
                     parts = c.split(':', 1)
                     udp_nodes.append({
-                        'name': name, 'ip_port': c, 'type': 'udp', 'task_id': tid,
+                        'name': name, 'group': group_key(name),
+                        'ip_port': c, 'type': 'udp', 'task_id': tid,
                         'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
                         'multicast': info.get('multicast', ''),
                     })
@@ -275,18 +326,19 @@ def collect_nodes():
                 if c:
                     parts = c.split(':', 1)
                     hls_nodes.append({
-                        'name': name, 'ip_port': c, 'type': 'hls', 'task_id': tid,
+                        'name': name, 'group': group_key(name),
+                        'ip_port': c, 'type': 'hls', 'task_id': tid,
                         'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
                         'path': info.get('path', '').lstrip('/'),
                     })
     return udp_nodes, hls_nodes
 
 def get_groups(nodes):
-    """将节点按 name 分组，返回分组列表（保持 config.ini 出现顺序）"""
+    """将节点按统一分组（省份+运营商）分组，返回分组列表（保持出现顺序）"""
     groups = []
     seen = set()
     for n in nodes:
-        g = n['name']
+        g = n.get('group') or group_key(n['name'])
         if g not in seen:
             seen.add(g)
             groups.append(g)
@@ -323,79 +375,191 @@ def tcp_ping(ip, port, timeout=3):
         return -1
 
 # ── 选中节点持久化 ──
+# 已选按统一分组（省份+运营商）存文件，如 udp_广东电信.txt；
+# 旧城市分组已选（udp_广东省梅州市中国电信.txt）首次读取时自动迁移，
+# 旧播放地址 /udp/广东省梅州市中国电信/... 映射到统一分组已选，继续可播。
 def _safe_filename(name):
     """将分组名转为安全的文件名"""
     return re.sub(r'[\\/:*?"<>|]', '_', name)
 
+
+_IP_PORT_RE = re.compile(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$')
+
+
+def _selected_entries(t):
+    """扫描某类型全部已选记录文件，返回条目列表。
+
+    每条: {group(原始分组名), key(统一分组名), ip_port, info,
+           txt_path, info_path, mtime}
+    只认内容为合法 ip:port 的 .txt；info 缺失/损坏时 info={}。
+    """
+    entries = []
+    if not os.path.isdir(DATA_DIR):
+        return entries
+    prefix = f'{t}_'
+    for fn in sorted(os.listdir(DATA_DIR)):
+        if not (fn.startswith(prefix) and fn.endswith('.txt') and '_info' not in fn):
+            continue
+        stem = fn[len(prefix):-4]
+        if re.match(r'^ip_\d+$', stem):
+            continue  # 节点结果文件 udp_ip_<task>.txt，不是已选记录
+        txt_path = os.path.join(DATA_DIR, fn)
+        try:
+            ip_port = open(txt_path, encoding='utf-8').read().strip()
+        except OSError:
+            continue
+        if not _IP_PORT_RE.match(ip_port or ''):
+            continue
+        info_path = os.path.join(DATA_DIR, f'{prefix}{stem}_info.json')
+        info = {}
+        if os.path.exists(info_path):
+            try:
+                info = json.load(open(info_path, encoding='utf-8')) or {}
+            except Exception:
+                info = {}
+        group = re.sub(r'\s+', '', str(info.get('group') or stem))
+        try:
+            mtime = os.path.getmtime(txt_path)
+        except OSError:
+            mtime = 0
+        entries.append({'group': group, 'key': group_key(group),
+                        'ip_port': ip_port, 'info': info,
+                        'txt_path': txt_path,
+                        'info_path': info_path if os.path.exists(info_path) else None,
+                        'mtime': mtime})
+    return entries
+
+
+_migrate_lock = threading.Lock()
+
+
+def migrate_selected(t=None):
+    """旧城市分组已选自动迁移到统一分组（省份+运营商），幂等。
+
+    多个城市已选冲突时：已有统一分组已选优先保留；否则优先仍在
+    当前节点池的，其次健康分高（历史测速/断流综合），再其次最近选的。
+    迁移后删除旧城市已选文件并记日志。返回迁移记录列表。
+    """
+    types = (t,) if t in ('udp', 'hls') else ('udp', 'hls')
+    migrated = []
+    with _migrate_lock:
+        for tt in types:
+            buckets = {}
+            for e in _selected_entries(tt):
+                buckets.setdefault(e['key'], []).append(e)
+            legacy_buckets = {k: v for k, v in buckets.items()
+                              if any(e['group'] != k for e in v)}
+            if not legacy_buckets:
+                continue
+            udp_nodes, hls_nodes = collect_nodes()
+            pool = {n['ip_port'] for n in (udp_nodes if tt == 'udp' else hls_nodes)}
+            health = _db_health_map()
+            for key, entries in legacy_buckets.items():
+                unified = [e for e in entries if e['group'] == key]
+                if unified:
+                    winner = unified[0]
+                else:
+                    def _rank(e):
+                        when = str((e['info'] or {}).get('time') or '')
+                        return (e['ip_port'] in pool,
+                                health.get(e['ip_port'], 50),
+                                when, e['mtime'])
+                    winner = max(entries, key=_rank)
+                    info = dict(winner['info'] or {})
+                    node_id = info.get('id', '')
+                    if not node_id:
+                        nodes = udp_nodes if tt == 'udp' else hls_nodes
+                        node = next((n for n in nodes
+                                     if n['ip_port'] == winner['ip_port']), None)
+                        if node:
+                            node_id = (node.get('multicast') or '') if tt == 'udp' \
+                                else (node.get('path') or '')
+                    os.makedirs(DATA_DIR, exist_ok=True)
+                    gsafe = _safe_filename(key)
+                    with open(os.path.join(DATA_DIR, f'{tt}_{gsafe}.txt'),
+                              'w', encoding='utf-8') as f:
+                        f.write(winner['ip_port'])
+                    info.update({'ip_port': winner['ip_port'], 'id': node_id,
+                                 'group': key,
+                                 'migrated_from': winner['group']})
+                    info.setdefault('time', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+                    with open(os.path.join(DATA_DIR, f'{tt}_{gsafe}_info.json'),
+                              'w', encoding='utf-8') as f:
+                        json.dump(info, f, ensure_ascii=False)
+                removed = []
+                for e in entries:
+                    if e['group'] == key:
+                        continue
+                    removed.append(e['group'])
+                    for path in (e['txt_path'], e['info_path']):
+                        if path:
+                            try:
+                                os.remove(path)
+                            except OSError:
+                                pass
+                migrated.append({'type': tt, 'group': key,
+                                 'from': removed, 'ip_port': winner['ip_port']})
+                logger.info('[group-migrate] %s 旧分组已选 %s 迁移到统一分组「%s」'
+                            '（已选 %s）', tt, removed, key, winner['ip_port'])
+    return migrated
+
+
 def get_selected_group(t, group):
-    """读取某个分组选中的节点 ip:port（分组名空格不敏感，兼容旧带空格任务名）"""
-    f = os.path.join(DATA_DIR, f'{t}_{_safe_filename(group)}.txt')
-    if not os.path.exists(f):
-        # 旧任务名带空格、URL 已去空格时，按去空格后相等匹配
-        target = re.sub(r'\s+', '', group)
-        if os.path.isdir(DATA_DIR):
-            for fn in os.listdir(DATA_DIR):
-                if fn.startswith(f'{t}_') and fn.endswith('.txt') and '_info' not in fn:
-                    if re.sub(r'\s+', '', fn[len(t) + 1:-4]) == target:
-                        f = os.path.join(DATA_DIR, fn)
-                        break
-            else:
-                return None
-        else:
-            return None
-    s = open(f, encoding='utf-8').read().strip()
-    if s and re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', s):
-        return s
+    """读取某分组选中的节点 ip:port。
+
+    group 可传统一名（广东电信）或旧城市名（广东省梅州市中国电信），
+    都映射到统一分组已选；空格不敏感。未迁移时旧文件直接命中，
+    新地址查不到则触发一次迁移再查。
+    """
+    key = group_key(group)
+    entries = _selected_entries(t)
+    for e in entries:  # 统一分组已选优先
+        if e['group'] == key:
+            return e['ip_port']
+    if any(e['key'] == key for e in entries):
+        # 只有旧城市分组文件：先迁移（冲突时选最优），再返回统一已选，
+        # 保证旧地址与新地址播的是同一个节点
+        migrate_selected(t)
+        for e in _selected_entries(t):
+            if e['group'] == key:
+                return e['ip_port']
     return None
+
 
 def get_selected_group_info(t, group):
-    """读取某个分组选中的节点详细信息"""
-    f = os.path.join(DATA_DIR, f'{t}_{_safe_filename(group)}_info.json')
-    if os.path.exists(f):
-        return json.load(open(f, encoding='utf-8'))
-    return None
+    """读取某分组选中的节点详细信息（group 统一名/旧城市名均可）。"""
+    key = group_key(group)
+    entries = _selected_entries(t)
+    hit = next((e for e in entries if e['group'] == key), None) \
+        or next((e for e in entries if e['key'] == key), None)
+    if not hit:
+        return None
+    info = dict(hit['info'] or {})
+    info.setdefault('ip_port', hit['ip_port'])
+    info['group'] = key
+    return info
+
 
 def get_all_selected(t):
-    """获取某类型下所有已选分组: {group: ip_port}"""
+    """获取某类型下所有已选分组: {统一分组: ip_port}（自动迁移旧已选）"""
+    migrate_selected(t)
     result = {}
-    if not os.path.exists(DATA_DIR):
-        return result
-    prefix = f'{t}_'
-    for fn in os.listdir(DATA_DIR):
-        if fn.startswith(prefix) and fn.endswith('.txt') and '_info' not in fn:
-            group_encoded = fn[len(prefix):-4]
-            f = os.path.join(DATA_DIR, fn)
-            s = open(f, encoding='utf-8').read().strip()
-            if s and re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', s):
-                # 还原分组名：查找匹配的原始 group
-                for info_fn in os.listdir(DATA_DIR):
-                    if info_fn.startswith(prefix + group_encoded) and info_fn.endswith('_info.json'):
-                        jf = os.path.join(DATA_DIR, info_fn)
-                        try:
-                            info = json.load(open(jf, encoding='utf-8'))
-                            result[info.get('group', group_encoded)] = s
-                        except Exception:
-                            result[group_encoded] = s
-                        break
-                else:
-                    result[group_encoded] = s
+    for e in _selected_entries(t):
+        result.setdefault(e['key'], e['ip_port'])
     return result
 
+
 def get_all_selected_info(t):
-    """获取某类型下所有已选分组的详细信息: {group: info}"""
+    """获取某类型下所有已选分组的详细信息: {统一分组: info}"""
+    migrate_selected(t)
     result = {}
-    if not os.path.exists(DATA_DIR):
-        return result
-    prefix = f'{t}_'
-    for fn in os.listdir(DATA_DIR):
-        if fn.startswith(prefix) and fn.endswith('_info.json'):
-            try:
-                info = json.load(open(os.path.join(DATA_DIR, fn), encoding='utf-8'))
-                group = info.get('group', '')
-                if group:
-                    result[group] = info
-            except Exception:
-                pass
+    for e in _selected_entries(t):
+        if e['key'] in result:
+            continue
+        info = dict(e['info'] or {})
+        info.setdefault('ip_port', e['ip_port'])
+        info['group'] = e['key']
+        result[e['key']] = info
     return result
 
 
@@ -413,6 +577,7 @@ def _node_play_url(t, node):
 
 
 def _write_selected(t, group, ip_port, node_id):
+    group = group_key(group)  # 已选一律存统一分组（省份+运营商）
     gsafe = _safe_filename(group)
     with open(os.path.join(DATA_DIR, f'{t}_{gsafe}.txt'), 'w', encoding='utf-8') as f:
         f.write(ip_port)
@@ -500,7 +665,7 @@ def check_selected_nodes(measure_fn=None):
             infos = get_all_selected_info(t)
             for group, ip_port in selected.items():
                 group_nodes = [n for n in nodes
-                               if re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)]
+                               if (n.get('group') or group_key(n['name'])) == group]
                 cur = next((n for n in group_nodes if n['ip_port'] == ip_port), None)
                 if cur is None:
                     info = infos.get(group) or {}
@@ -568,8 +733,8 @@ def _remove_timeout_enabled():
 
 
 def _clear_selected(t, group):
-    """删除某分组已选记录（兼容旧带空格文件名的文件）。"""
-    target = re.sub(r'\s+', '', group)
+    """删除某分组已选记录：统一分组与旧城市分组文件一并清，防迁移复活。"""
+    key = group_key(group)
     if not os.path.isdir(DATA_DIR):
         return
     for fn in os.listdir(DATA_DIR):
@@ -577,7 +742,10 @@ def _clear_selected(t, group):
             continue
         base = fn[len(t) + 1:]
         stem = base[:-10] if base.endswith('_info.json') else base[:-4] if base.endswith('.txt') else None
-        if stem is not None and re.sub(r'\s+', '', stem) == target:
+        if stem is None:
+            continue
+        stem_clean = re.sub(r'\s+', '', stem)
+        if stem_clean == key or group_key(stem_clean) == key:
             try:
                 os.remove(os.path.join(DATA_DIR, fn))
             except OSError:
@@ -626,7 +794,8 @@ def remove_timeout_nodes(timed_out, latency_map=None):
         except OSError as e:
             logger.warning('[timeout-remove] 删除节点文件失败 %s: %s', f, e)
         result['removed'].append({
-            'type': n['type'], 'group': n['name'],
+            'type': n['type'], 'group': n.get('group') or group_key(n['name']),
+            'name': n['name'],
             'ip_port': n['ip_port'], 'task_id': n.get('task_id')})
         logger.warning('[timeout-remove] 节点 %s（%s分组「%s」）测速复测仍超时，'
                        '已移除并禁用扫描任务 Task%s',
@@ -639,7 +808,7 @@ def remove_timeout_nodes(timed_out, latency_map=None):
             if ip_port not in removed_set:
                 continue
             candidates = [n for n in nodes
-                          if re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)
+                          if (n.get('group') or group_key(n['name'])) == group
                           and n['ip_port'] not in removed_set
                           and (latency_map.get(n['ip_port']) is not None
                                and latency_map[n['ip_port']] >= 0)]
@@ -797,8 +966,6 @@ def panel():
     udp_nodes, hls_nodes = collect_nodes()
     udp_groups = get_groups(udp_nodes)
     hls_groups = get_groups(hls_nodes)
-    for n in hls_nodes:
-        n['group'] = n['name']
     sel_udp = get_all_selected('udp')
     sel_hls = get_all_selected('hls')
     sel_info_udp = get_all_selected_info('udp')
@@ -884,14 +1051,16 @@ def clear_log():
 # ═══════════════════════════════════════════════════════
 @bp.route('/ids/<group>')
 def group_ids(group):
-    """整套 ID：按省份+运营商匹配组播ID列表，把 ip:prot 套成当前选中节点的 ip:port。
+    """整套 ID：按统一分组（省份+运营商）匹配组播ID列表，套当前选中节点。
 
-    如分组「广东梅州电信」「广东汕尾电信」都套用 组播ID/广东电信.txt，
-    列表里的 http://ip:prot/udp/... 替换为 http://选中节点ip:port/udp/...
+    分组已统一为「广东电信」直接套 组播ID/广东电信.txt；旧城市名
+    （广东梅州电信等）入口同样映射到统一分组。列表里的
+    http://ip:prot/udp/... 替换为 http://选中节点ip:port/udp/...
     """
     if not session.get('csrf_token'):
         session['csrf_token'] = secrets.token_hex(16)
-    # 1) 找列表文件：精确同名优先，其次省份(前2字)+运营商(文件名后半)匹配
+    group = group_key(group)  # 旧城市名入口映射到统一分组
+    # 1) 找列表文件：统一分组同名优先，其次省份(前2字)+运营商(文件名后半)匹配
     file_path = os.path.join(M3U_DIR, f'{group}.txt')
     matched = group if os.path.exists(file_path) else None
     if not matched and os.path.isdir(M3U_DIR):
@@ -914,7 +1083,8 @@ def group_ids(group):
     ip_port = get_selected_group('udp', group)
     if not ip_port:
         udp_nodes, _ = collect_nodes()
-        node = next((n for n in udp_nodes if n['name'] == group), None)
+        node = next((n for n in udp_nodes
+                     if (n.get('group') or group_key(n['name'])) == group), None)
         ip_port = node['ip_port'] if node else None
     if not ip_port:
         body = render_template_string(IDS_HTML,
@@ -1128,15 +1298,17 @@ def api_select():
         return jsonify(ok=False, error='invalid type'), 400
     if not re.match(r'^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$', ip_port):
         return jsonify(ok=False, error='invalid ip_port'), 400
-    # 公开接口收紧：只能选择已存在节点，且分组与节点名匹配，防任意写 ip:port
+    # 公开接口收紧：只能选择已存在节点，且分组与节点统一分组匹配
+    # （旧前端传城市名也接受，映射到统一分组），防任意写 ip:port
     udp_nodes, hls_nodes = collect_nodes()
     nodes = udp_nodes if t == 'udp' else hls_nodes
     node = next((n for n in nodes
                  if n['ip_port'] == ip_port
-                 and re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)), None)
+                 and (n.get('group') or group_key(n['name'])) == group_key(group)), None)
     if not node:
         return jsonify(ok=False, error='节点不存在或分组不匹配'), 400
-    group = node['name']
+    group = node.get('group') or group_key(node['name'])
+    migrate_selected(t)  # 先迁移旧已选，再写新选择，避免旧文件残留
     node_id = (node.get('multicast') or '') if t == 'udp' else (node.get('path') or '')
 
     gsafe = _safe_filename(group)
@@ -1155,11 +1327,8 @@ def api_clear():
     group = request.args.get('group', '')
     if t not in ('udp', 'hls'):
         return jsonify(ok=False, error='invalid type'), 400
-    gsafe = _safe_filename(group)
-    for ext in ('.txt', '_info.json'):
-        p = os.path.join(DATA_DIR, f'{t}_{gsafe}{ext}')
-        if os.path.exists(p):
-            os.remove(p)
+    group = group_key(group)
+    _clear_selected(t, group)  # 统一分组 + 旧城市分组文件一并清
     return jsonify(ok=True, type=t, group=group)
 
 # ── API: 节点测速（单个） ──
@@ -2102,7 +2271,7 @@ function buildSubTabs(){
   for (var i=0;i<groups.length;i++){
     var g = groups[i];
     var cnt = 0;
-    for (var j=0;j<allNodes.length;j++){ if (allNodes[j].name === g) cnt++; }
+    for (var j=0;j<allNodes.length;j++){ if ((allNodes[j].group||allNodes[j].name) === g) cnt++; }
     var cls = (subTab === g) ? ' active' : '';
     if (selObj[g]) cls += ' has-sel';
     h += '<button class="subtab'+cls+'" onclick="switchSubTab(\''+g.replace(/'/g,"\\'")+'\')">'+g+'<span class="cnt2">('+cnt+')</span></button>';
@@ -2120,7 +2289,7 @@ function getFilteredNodes(){
   var all = nodesFor(ct);
   if (subTab === 'all') return all;
   var filtered = [];
-  for (var i=0;i<all.length;i++){ if (all[i].name === subTab) filtered.push(all[i]); }
+  for (var i=0;i<all.length;i++){ if ((all[i].group||all[i].name) === subTab) filtered.push(all[i]); }
   return filtered;
 }
 
@@ -2130,11 +2299,12 @@ function pick(ipPort){
   for (var i=0;i<ns.length;i++){ if (ns[i].ip_port === ipPort){ node = ns[i]; break; } }
   if (!node) return;
   var nodeId = ct==='udp' ? (node.multicast || '') : (node.path || '');
-  var group = node.name;
+  var group = node.group || node.name;
   fetch('/ipscan/api/select?type='+ct+'&ip_port='+encodeURIComponent(node.ip_port)+'&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(group), {method:'POST'})
     .then(function(r){return r.json()})
     .then(function(data){
       if (data.ok){
+        group = data.group || group;
         if (ct === 'udp') { selUdp[group] = node.ip_port; selInfoUdp[group] = {ip_port:node.ip_port, id:data.id, group:group}; }
         else { selHls[group] = node.ip_port; selInfoHls[group] = {ip_port:node.ip_port, id:data.id, group:group}; }
         buildSubTabs();
@@ -2155,7 +2325,7 @@ function clearGroup(group){
         var curSel = selFor(ct)[group];
         for (var i=0;i<allNodes.length;i++){
           var n = allNodes[i];
-          if (n.name !== group) continue;
+          if ((n.group||n.name) !== group) continue;
           if (n.ip_port === curSel) continue;   /* 排除当前已选节点本身 */
           var c = speedCache[n.ip_port];
           if (!c || c.testing || c.latency < 0) continue;
@@ -2264,11 +2434,12 @@ function renderList(){
   } else {
     for (var i=0;i<ns.length;i++){
       var n = ns[i];
-      var ngroup = n.name;
+      var ngroup = n.group || n.name;
       var isSel = selObj[ngroup] === n.ip_port;
       h += '<div class="nc'+(isSel?' sel':'')+'" onclick="pick(\''+n.ip_port+'\')">';
       h += '<div class="ni"><div class="name">'+n.name+'</div>';
       h += '<div class="ip">'+n.ip_port+'</div>';
+      if (ngroup !== n.name) h += '<div class="extra">分组: '+ngroup+'</div>';
       if (n.multicast) h += '<div class="extra">组播: '+n.multicast+'</div>';
       if (n.path) h += '<div class="extra">路径: '+n.path+'</div>';
       h += '</div>';
@@ -2345,7 +2516,7 @@ function autoSelectFailed(tt){
     if (c && c.latency >= 0) continue;     /* 当前节点测速有效,不动 */
     /* 当前节点失效 → 找同分组其它有效节点中速度最快的(不含当前节点本身) */
     var allInGroup = [];
-    for (var j=0;j<nodes.length;j++){ if (nodes[j].name === g && nodes[j].ip_port !== curIp) allInGroup.push(nodes[j]); }
+    for (var j=0;j<nodes.length;j++){ if ((nodes[j].group||nodes[j].name) === g && nodes[j].ip_port !== curIp) allInGroup.push(nodes[j]); }
     let best = null, bestLat = Infinity;
     for (var k=0;k<allInGroup.length;k++){
       var sc = speedCache[allInGroup[k].ip_port];
