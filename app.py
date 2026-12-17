@@ -6,6 +6,18 @@ import re
 import secrets
 import threading
 import time
+
+# 时区校准为中国时区：Docker 镜像已设 ENV TZ=Asia/Shanghai；本地直接运行
+# （run.sh/run.bat）时若环境没设 TZ 也默认北京时间，日志/面板时间/日期统计
+# 不再差 8 小时。用户显式设了 TZ 则尊重其设置。Windows 无 tzset，容错跳过
+# （Windows 本地时间由系统时区决定，一般已是北京时间）。
+os.environ.setdefault('TZ', 'Asia/Shanghai')
+if hasattr(time, 'tzset'):
+    try:
+        time.tzset()
+    except Exception:
+        pass
+
 from datetime import date
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse

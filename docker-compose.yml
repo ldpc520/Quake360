@@ -4,6 +4,9 @@ services:
     container_name: iptv-monitor
     ports:
       - "6605:6605"
+    environment:
+      # 中国时区（镜像已默认，此处显式写明防宿主机环境干扰）
+      - TZ=Asia/Shanghai
     # data 卷持久化全部运行时数据：config.ini（首次启动自动生成）、
     # iptv.db、.secret_key、令牌状态、archive 存档。容器重建不丢配置。
     # 容器启动自动修正 data 目录权限，无需手动 chown

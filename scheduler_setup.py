@@ -15,7 +15,10 @@ from config_manager import load_config, get_general_bool, get_general_int
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('scheduler')
 
-sched = BackgroundScheduler()
+# 中国时区：采集/验证/Token 每日校验的整点按北京时间走，不受容器 UTC 影响
+TIMEZONE = 'Asia/Shanghai'
+
+sched = BackgroundScheduler(timezone=TIMEZONE)
 
 
 def scrape_hours(times):
@@ -71,7 +74,7 @@ def setup_scheduler():
     if auto_scrape:
         times = cp.getint('general', 'scrape_times_per_day', fallback=3)
         for h in scrape_hours(times):
-            sched.add_job(_scrape_job, CronTrigger(hour=h, minute=0),
+            sched.add_job(_scrape_job, CronTrigger(hour=h, minute=0, timezone=TIMEZONE),
                           id=f'scrape_{h}', replace_existing=True,
                           misfire_grace_time=1)  # 错过>1s不补跑，避免重启时白抓一次
             logger.info('已排程 采集: 每天 %02d:00', h)
@@ -87,14 +90,14 @@ def setup_scheduler():
             if hh in seen_hours:
                 continue
             seen_hours.add(hh)
-            sched.add_job(_validate_job, CronTrigger(hour=hh, minute=15),
+            sched.add_job(_validate_job, CronTrigger(hour=hh, minute=15, timezone=TIMEZONE),
                           id=f'validate_{hh}', replace_existing=True,
                           misfire_grace_time=1)
             logger.info('已排程 验证: 每天 %02d:15', hh)
 
     if get_general_bool(cp, 'auto_failover', True):
         minutes = get_general_int(cp, 'failover_interval_min', 5, 1, 1440)
-        sched.add_job(_failover_job, IntervalTrigger(minutes=minutes),
+        sched.add_job(_failover_job, IntervalTrigger(minutes=minutes, timezone=TIMEZONE),
                       id='failover', replace_existing=True,
                       misfire_grace_time=60, max_instances=1)
         logger.info('已排程 节点自动切换检测: 每 %d 分钟', minutes)
@@ -105,7 +108,7 @@ def setup_scheduler():
         sched.start()
 
     # 服务器级 Token 每日校验：每天 00:00 检查远端 Token 是否变化（变化则作废并要求重新激活）
-    sched.add_job(_token_job, CronTrigger(hour=0, minute=0),
+    sched.add_job(_token_job, CronTrigger(hour=0, minute=0, timezone=TIMEZONE),
                   id='token_daily', replace_existing=True, misfire_grace_time=1)
     logger.info('已排程 Token 每日校验: 每天 00:00')
 

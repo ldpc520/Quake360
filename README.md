@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.2.2**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.2.3**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -44,7 +44,7 @@ scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.2.2，页面页脚同步显示）
+VERSION             版本号（当前 v1.2.3，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -58,6 +58,8 @@ services:
     container_name: quake360
     ports:
       - "6605:6605"
+    environment:
+      - TZ=Asia/Shanghai
     volumes:
       - /vol1/1000/docker/quake360/data:/app/data
     restart: unless-stopped
@@ -71,6 +73,8 @@ services:
 > **旧版升级注意**：新版配置改存 `data/config.ini`。从旧镜像升级前，请先把旧容器里的 `/app/config.ini` 拷到宿主机 `data/` 目录（`docker cp iptv-monitor:/app/config.ini ./data/config.ini`），否则会生成默认配置（初始密码 123456、API Key 为空）。
 
 容器启动时会自动修正 `data` 目录权限并降权运行，宿主机不用做任何手动操作。
+
+> **时区**：镜像已内置中国时区（`TZ=Asia/Shanghai`），日志、面板显示时间与定时任务（采集/验证/Token 每日校验的整点）都按北京时间走；compose 示例也显式写了 `TZ=Asia/Shanghai`，照抄即可，不用再改。本地直接运行（`run.sh`/`run.bat`）未设 `TZ` 时程序也会默认北京时间。
 
 ## 访问路径
 
@@ -169,6 +173,7 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集、节点自动切换均由 APScheduler 在后台调度；容器内由 gunicorn（workers=1、threads=8）运行；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+- **v1.2.3**：时区校准为中国时区——Docker 镜像内置 `TZ=Asia/Shanghai`（含 `/etc/localtime`），调度器与 CronTrigger 显式 `Asia/Shanghai`，compose 示例加 `environment: TZ=Asia/Shanghai`，本地运行未设 TZ 时程序默认北京时间（Windows 无 tzset 容错）；日志/面板时间/定时整点不再差 8 小时。Quake API 查询仍用 UTC 不变。
 - **v1.2.2**：七项改进——节点自动切换（定时检测已选、挂了切同组最快备用、面板看切换记录）、新版本检测提示（缓存 6 小时）、扫描任务连续失败自动禁用（可配阈值/开关）、节点健康分（列表展示排序，流水线与自动切换综合健康分+延迟）、配置备份/恢复 zip（恢复前自动备份）、镜像多架构 amd64+arm64、gunicorn 运行（workers=1 多线程）。
 - **v1.2.1**：断流检测改进——停顿间隔判定（`general.stall_seconds` 默认 3 秒）、TS 同步字节/内容假流校验（非 TS 格式保守放行）、m3u8 拉第一个分片实测、判坏复测一次确认、检测并发 50→20。
 - **v1.2.0**：采集后自动流水线——自动/手动采集后自动验证、断流检测、清理卡顿/断流，并把速度最快的前 10 个自动加入扫描任务；配置页可开关（`general.auto_pipeline`，默认开）。

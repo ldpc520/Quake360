@@ -3,9 +3,13 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# 中国时区：容器默认 UTC 会让日志/面板时间/定时任务差 8 小时
+ENV TZ=Asia/Shanghai
+
 # 基础系统库；aiohttp/apscheduler 均有预编译 wheel，无需 gcc
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
 # 先装依赖，利用 Docker 层缓存（requirements 已锁定版本）
