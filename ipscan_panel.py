@@ -3601,11 +3601,26 @@ TOOLS_HTML = r'''
 .empty-state{text-align:center;padding:40px 20px;color:var(--dim)}
 .empty-state .icon-lg{font-size:48px;margin-bottom:12px}
 
+/* 组播/酒店子 TAB：白底绿边绿字，选中绿底白字 */
+.ids-subtabs{display:flex;gap:8px;margin:0 0 12px;flex-wrap:wrap}
+.ids-subtab{padding:6px 16px;border:1px solid #20a53a;border-radius:6px;background:#fff;
+  color:#20a53a;font-size:13px;font-weight:600;cursor:pointer;transition:all .15s}
+.ids-subtab:hover{background:rgba(32,165,58,.08)}
+.ids-subtab.active{background:#20a53a;color:#fff}
+/* 查看展开行：紧跟分组行下方 */
+.ids-expand>td{background:rgba(32,165,58,.04);padding:12px 14px}
+.ids-expand-bar{display:flex;justify-content:space-between;align-items:center;
+  flex-wrap:wrap;gap:8px;margin-bottom:8px;font-size:12.5px;font-weight:600;color:var(--text)}
+.ids-expand pre{font-family:Consolas,monospace;font-size:12px;line-height:1.8;
+  white-space:pre-wrap;word-break:break-all;color:var(--text);max-height:480px;
+  overflow-y:auto;margin:0}
+
 @media(max-width:720px){
   .tb-stats{flex-direction:column }
   .tb-stat{min-width:auto }
   .tb-table{font-size:11.5px }
   .tb-table th,.tb-table td{padding:7px 6px }
+  .ids-subtab{padding:6px 14px}
 }
 </style>
 
@@ -3614,7 +3629,7 @@ TOOLS_HTML = r'''
 <!-- Tab 按钮栏 -->
 <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
   <button id="tabBtnIptv" class="tb-tab active" onclick="switchTab('iptv')">📺 频道查询</button>
-  <button id="tabBtnM3u" class="tb-tab" onclick="switchTab('m3u')">📁 组播ID / 整套列表</button>
+  <button id="tabBtnM3u" class="tb-tab" onclick="switchTab('m3u')">📁 组播列表/酒店列表</button>
 </div>
 
 
@@ -3658,23 +3673,16 @@ display:{{ 'block' if hint else 'none' }}">{{ hint }}</p>
 
   <div id="iptvList" style="margin-top:16px"></div>
 </div>
-<!-- 📁 Tab: 组播ID自动获取 + 整套列表查看/导出（含酒店指纹组） -->
+<!-- 📁 Tab: 组播列表/酒店列表查看/导出 -->
 <div id="tabM3u" class="tb-pane" style="display:none">
   <div class="tb-card">
-    <div class="tb-title"><span>📁 组播ID自动获取 / 整套列表</span></div>
-    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">组播列表按省份+运营商从公开仓库自动获取并用已选节点逐条实测，只存通的；酒店指纹组频道表来自已采集明细。整套地址走代理分组路径，已选节点自动切换后地址不变。</p>
-    <div id="m3uList"></div>
-    <div id="idsView" style="display:none;margin-top:16px">
-      <div class="tb-title" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <span id="idsViewTitle">整套列表</span>
-        <span>
-          <button class="tb-btn tb-btn-outline tb-btn-sm" onclick="copyIdsView()">📋 复制全部</button>
-          <button class="tb-btn tb-btn-outline tb-btn-sm" id="idsExportM3u">🎵 导出 M3U</button>
-          <button class="tb-btn tb-btn-outline tb-btn-sm" id="idsExportTxt">📄 导出 TXT</button>
-        </span>
-      </div>
-      <pre id="idsViewBody" style="font-family:Consolas,monospace;font-size:12px;line-height:1.8;white-space:pre-wrap;word-break:break-all;color:var(--text);max-height:480px;overflow-y:auto"></pre>
+    <div class="tb-title"><span>📁 组播列表/酒店列表</span></div>
+    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">组播列表按省份+运营商从公开仓库自动获取并用已选节点逐条实测，只存通的；酒店指纹组频道表来自已采集明细。整套地址走代理分组路径，已选节点自动切换后地址不变。点「查看」在该行下方展开列表。</p>
+    <div class="ids-subtabs">
+      <button id="idsSubMulticast" class="ids-subtab active" onclick="switchIdsKind('multicast')">组播</button>
+      <button id="idsSubHotel" class="ids-subtab" onclick="switchIdsKind('hotel')">酒店</button>
     </div>
+    <div id="m3uList"></div>
   </div>
 </div>
 
@@ -3835,39 +3843,73 @@ mime = 'text/plain'; name = 'channels.txt';
   toast('已导出 ' + name, 'ok');
 }
 
-// ─── 组播ID自动获取状态 / 整套查看导出 ───
-var idsViewGroup = '';
-var idsViewLines = [];
+// ─── 组播列表/酒店列表：子 TAB + 行下展开查看 ───
+var idsKind = 'multicast';       // 当前子 TAB：multicast | hotel
+var idsItems = [];               // 状态接口缓存（两类都在，按 kind 过滤显示）
+var idsOpenGroup = '';           // 当前展开的分组（手风琴，同时只开一个）
+var idsOpenLines = [];           // 展开分组的频道行
+var idsOpenSelected = '';
 var m3uPollTimer = null;
+function switchIdsKind(kind) {
+  idsKind = kind;
+  document.getElementById('idsSubMulticast').classList.toggle('active', kind === 'multicast');
+  document.getElementById('idsSubHotel').classList.toggle('active', kind === 'hotel');
+  renderIdsTable();
+}
 function loadM3uFiles() {
   var box = document.getElementById('m3uList');
   if(!box) return;
   fetch('/ipscan/api/multicast_ids').then(function(r){return r.json();}).then(function(d){
     if(!d.ok){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(d.error||'加载失败')+'</p></div>'; return; }
-    if(!d.items.length){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">📂</div><p>暂无分组（先有 UDP/酒店节点后自动出现）</p></div>'; return; }
-    var html = '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>分组</th><th>频道数</th><th>来源</th><th>更新时间</th><th>已选节点</th><th>操作</th></tr></thead><tbody>';
-    var anyRefreshing = false;
-    d.items.forEach(function(it){
-      var safe = escAttr(it.group);
-      if(it.refreshing) anyRefreshing = true;
-      html += '<tr><td style="font-weight:600">'+esc(it.group)+(it.kind==='hotel'&&it.hotels?' <span style="color:var(--dim);font-weight:400">('+it.hotels+'家)</span>':'')+'</td>';
-      html += '<td>'+(it.exists?it.channels:'—')+'</td>';
-      html += '<td style="color:var(--dim)">'+esc(it.source||(it.has_source?'待自动获取':'无公开源'))+(it.error?'<div style="color:#e74c3c;font-size:11px">'+esc(it.error)+'</div>':'')+'</td>';
-      html += '<td style="color:var(--dim)">'+esc(it.updated_at||'—')+'</td>';
-      html += '<td style="font-family:monospace;font-size:11px">'+esc(it.selected||'—')+'</td><td style="white-space:nowrap">';
-      if(it.kind==='multicast'){
-        html += '<button class="btn-copy" data-group="'+safe+'" '+(it.refreshing?'disabled':'')+' onclick="refreshIds(this.dataset.group)">'+(it.refreshing?'⏳ 刷新中':'🔄 立即刷新')+'</button> ';
-      }
-      html += '<button class="btn-copy" data-group="'+safe+'" onclick="viewIds(this.dataset.group)">👁 查看</button> ';
-      html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'m3u\')">M3U</button> ';
-      html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'txt\')">TXT</button>';
-      html += '</td></tr>';
-    });
-    html += '</tbody></table></div>';
-    box.innerHTML = html;
+    idsItems = d.items || [];
+    renderIdsTable();
     if(m3uPollTimer){ clearTimeout(m3uPollTimer); m3uPollTimer = null; }
-    if(anyRefreshing) m3uPollTimer = setTimeout(loadM3uFiles, 4000);
+    if(idsItems.some(function(it){ return it.refreshing; }))
+      m3uPollTimer = setTimeout(loadM3uFiles, 4000);
   }).catch(function(e){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(e.message)+'</p></div>'; });
+}
+function renderIdsTable() {
+  var box = document.getElementById('m3uList');
+  if(!box) return;
+  var items = idsItems.filter(function(it){ return it.kind === idsKind; });
+  if(!items.length){
+    box.innerHTML = '<div class="empty-state"><div class="icon-lg">📂</div><p>'
+      + (idsKind === 'hotel' ? '暂无酒店指纹组（酒店采集入库后自动出现）'
+                             : '暂无组播分组（先有 UDP 节点后自动出现）') + '</p></div>';
+    return;
+  }
+  var html = '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>分组</th><th>频道数</th><th>来源</th><th>更新时间</th><th>已选节点</th><th>操作</th></tr></thead><tbody>';
+  items.forEach(function(it){
+    var safe = escAttr(it.group);
+    var open = (it.group === idsOpenGroup);
+    html += '<tr><td style="font-weight:600">'+esc(it.group)+(it.kind==='hotel'&&it.hotels?' <span style="color:var(--dim);font-weight:400">('+it.hotels+'家)</span>':'')+'</td>';
+    html += '<td>'+(it.exists?it.channels:'—')+'</td>';
+    html += '<td style="color:var(--dim)">'+esc(it.source||(it.has_source?'待自动获取':'无公开源'))+(it.error?'<div style="color:#e74c3c;font-size:11px">'+esc(it.error)+'</div>':'')+'</td>';
+    html += '<td style="color:var(--dim)">'+esc(it.updated_at||'—')+'</td>';
+    html += '<td style="font-family:monospace;font-size:11px">'+esc(it.selected||'—')+'</td><td style="white-space:nowrap">';
+    if(it.kind==='multicast'){
+      html += '<button class="btn-copy" data-group="'+safe+'" '+(it.refreshing?'disabled':'')+' onclick="refreshIds(this.dataset.group)">'+(it.refreshing?'⏳ 刷新中':'🔄 立即刷新')+'</button> ';
+    }
+    html += '<button class="btn-copy" data-group="'+safe+'" onclick="viewIds(this.dataset.group)">'+(open?'▲ 收起':'👁 查看')+'</button> ';
+    html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'m3u\')">M3U</button> ';
+    html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'txt\')">TXT</button>';
+    html += '</td></tr>';
+    if(open){
+      html += '<tr class="ids-expand"><td colspan="6">'
+        + '<div class="ids-expand-bar"><span>'+esc(it.group)+'（'+idsOpenLines.length+' 条'
+        + (idsOpenSelected ? ' · 已选 '+esc(idsOpenSelected) : '')+'）</span><span>'
+        + '<button class="btn-copy" data-group="'+safe+'" onclick="copyIdsView(this.dataset.group)">📋 复制全部</button> '
+        + '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'m3u\')">🎵 导出 M3U</button> '
+        + '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'txt\')">📄 导出 TXT</button>'
+        + '</span></div><pre>'
+        + esc(idsOpenLines.length
+            ? idsOpenLines.map(function(l){ return l.name + ',' + l.url; }).join('\n')
+            : '暂无频道（组播请先立即刷新自动获取，酒店需先采集入库）')
+        + '</pre></td></tr>';
+    }
+  });
+  html += '</tbody></table></div>';
+  box.innerHTML = html;
 }
 function refreshIds(group) {
   fetch('/ipscan/api/multicast_ids/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({group: group})})
@@ -3877,22 +3919,22 @@ function refreshIds(group) {
     }).catch(function(e){ toast(e.message,'error'); });
 }
 function viewIds(group) {
+  if(group === idsOpenGroup){  // 再次点击收起
+    idsOpenGroup = ''; idsOpenLines = []; idsOpenSelected = '';
+    renderIdsTable();
+    return;
+  }
   fetch('/ipscan/api/multicast_ids/view?group=' + encodeURIComponent(group)).then(function(r){return r.json();}).then(function(d){
     if(!d.ok){ toast(d.error||'加载失败','error'); return; }
-    idsViewGroup = d.group; idsViewLines = d.lines || [];
-    document.getElementById('idsView').style.display = 'block';
-    document.getElementById('idsViewTitle').textContent = '整套列表 · ' + d.group + '（' + idsViewLines.length + ' 条' + (d.selected ? ' · 已选 ' + d.selected : '') + '）';
-    document.getElementById('idsViewBody').textContent = idsViewLines.length
-      ? idsViewLines.map(function(l){ return l.name + ',' + l.url; }).join('\n')
-      : '暂无频道（组播请先立即刷新自动获取，酒店需先采集入库）';
-    document.getElementById('idsExportM3u').onclick = function(){ exportIds(idsViewGroup, 'm3u'); };
-    document.getElementById('idsExportTxt').onclick = function(){ exportIds(idsViewGroup, 'txt'); };
-    document.getElementById('idsView').scrollIntoView({behavior:'smooth'});
+    idsOpenGroup = d.group; idsOpenLines = d.lines || []; idsOpenSelected = d.selected || '';
+    // 旧 ids_group 跳转：自动切到对应子 TAB 再展开
+    var kind = d.group.indexOf('酒店组-') === 0 ? 'hotel' : 'multicast';
+    if(kind !== idsKind) switchIdsKind(kind); else renderIdsTable();
   }).catch(function(e){ toast(e.message,'error'); });
 }
-function copyIdsView() {
-  if(!idsViewLines.length){ toast('暂无频道','error'); return; }
-  cp(idsViewLines.map(function(l){ return l.name + ',' + l.url; }).join('\n'));
+function copyIdsView(group) {
+  if(group !== idsOpenGroup || !idsOpenLines.length){ toast('暂无频道','error'); return; }
+  cp(idsOpenLines.map(function(l){ return l.name + ',' + l.url; }).join('\n'));
 }
 function exportIds(group, fmt) {
   window.location.href = '/ipscan/api/multicast_ids/export?group=' + encodeURIComponent(group) + '&format=' + fmt;
