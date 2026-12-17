@@ -382,6 +382,8 @@ def _config_context(cp=None):
         'task_auto_disable': cp.get('general', 'task_auto_disable', fallback='true').strip().lower()
                       in ('1', 'true', 'yes', 'on', '是'),
         'task_fail_threshold': cp.get('general', 'task_fail_threshold', fallback='3'),
+        'remove_timeout_nodes': cp.get('general', 'remove_timeout_nodes', fallback='true').strip().lower()
+                      in ('1', 'true', 'yes', 'on', '是'),
         **quake,
     }
     region_rows = [
@@ -429,6 +431,7 @@ def config():
             'failover_interval_min': request.form.get('failover_interval_min', ''),
             'task_auto_disable': request.form.get('task_auto_disable', ''),
             'task_fail_threshold': request.form.get('task_fail_threshold', ''),
+            'remove_timeout_nodes': request.form.get('remove_timeout_nodes', ''),
             'api_key': request.form.get('api_key', ''),
             'geo_field': request.form.get('geo_field', ''),
             'page_size': request.form.get('page_size', ''),

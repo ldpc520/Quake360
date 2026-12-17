@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.2.3**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.2.4**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -44,7 +44,7 @@ scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.2.3，页面页脚同步显示）
+VERSION             版本号（当前 v1.2.4，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -143,6 +143,7 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 | `stall_seconds` | `[general]` | 停顿判定阈值秒数（默认 3）：拉流中相邻数据块间隔超过此值判卡顿，之后再无数据判断流；判坏复测一次确认 |
 | `auto_failover` / `failover_interval_min` | `[general]` | 节点自动切换开关（默认开）与检测间隔分钟（默认 5） |
 | `task_auto_disable` / `task_fail_threshold` | `[general]` | 扫描任务自动禁用开关（默认开）与连续失败阈值（默认 3） |
+| `remove_timeout_nodes` | `[general]` | 测速超时节点移除开关（默认开）：面板测速复测仍超时的节点自动移除并禁用对应扫描任务 |
 | `api_key` | `[quake]` | Quake 360 的 API Key（必填，免费账户每月约 6000 次额度） |
 | `service_query` | `[quake]` | 默认匹配 udpxy 的查询片段 |
 | `page_size` / `max_pages` | `[quake]` | 每页条数（≤50）/ 翻页数 |
@@ -173,6 +174,7 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集、节点自动切换均由 APScheduler 在后台调度；容器内由 gunicorn（workers=1、threads=8）运行；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+- **v1.2.4**：修复节点面板底部「最近自动切换」HTML 标签被转义原样显示（改模板渲染，原因显示中文卡顿/断流/超时）；手机端分组卡片复制/清除/整套ID按钮溢出边框（窄屏按钮组换行到卡片内、地址断行，公开/登录后一致）；测速超时节点直接移除——复测仍超时才删节点并禁用对应扫描任务（保留可重新启用，配置页 `remove_timeout_nodes` 默认开可关），已选节点被移除自动切同组最快可用、无可用清除已选。
 - **v1.2.3**：时区校准为中国时区——Docker 镜像内置 `TZ=Asia/Shanghai`（含 `/etc/localtime`），调度器与 CronTrigger 显式 `Asia/Shanghai`，compose 示例加 `environment: TZ=Asia/Shanghai`，本地运行未设 TZ 时程序默认北京时间（Windows 无 tzset 容错）；日志/面板时间/定时整点不再差 8 小时。Quake API 查询仍用 UTC 不变。
 - **v1.2.2**：七项改进——节点自动切换（定时检测已选、挂了切同组最快备用、面板看切换记录）、新版本检测提示（缓存 6 小时）、扫描任务连续失败自动禁用（可配阈值/开关）、节点健康分（列表展示排序，流水线与自动切换综合健康分+延迟）、配置备份/恢复 zip（恢复前自动备份）、镜像多架构 amd64+arm64、gunicorn 运行（workers=1 多线程）。
 - **v1.2.1**：断流检测改进——停顿间隔判定（`general.stall_seconds` 默认 3 秒）、TS 同步字节/内容假流校验（非 TS 格式保守放行）、m3u8 拉第一个分片实测、判坏复测一次确认、检测并发 50→20。

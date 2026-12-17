@@ -136,6 +136,9 @@ task_auto_disable = true
 ; 自动禁用阈值：连续扫描失败次数达到此值禁用
 task_fail_threshold = 3
 
+; 测速超时节点移除：节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务
+remove_timeout_nodes = true
+
 [quake]
 ; ===== Quake 360 网络空间测绘（官方 API，免费账户每月约 6000 次额度，每页最多 50 条）=====
 ; 在 https://quake.360.net 登录 → 右上角头像 → 个人中心 / API KEY 里生成，把值填到下面。
@@ -537,6 +540,7 @@ def save_structured_config(settings, region_rows):
     task_fail_threshold = _parse_int_setting(
         settings, 'task_fail_threshold', '任务自动禁用阈值', 1, 30,
     ) if str(settings.get('task_fail_threshold', '')).strip() else 3
+    remove_timeout_nodes = bool(settings.get('remove_timeout_nodes')) if 'remove_timeout_nodes' in settings else get_general_bool(load_config(), 'remove_timeout_nodes', True)
     validate_timeout = _parse_int_setting(
         settings, 'validate_timeout', '拉流验证超时', 1, 120,
     )
@@ -647,6 +651,7 @@ def save_structured_config(settings, region_rows):
         'failover_interval_min': str(failover_interval_min),
         'task_auto_disable': 'true' if task_auto_disable else 'false',
         'task_fail_threshold': str(task_fail_threshold),
+        'remove_timeout_nodes': 'true' if remove_timeout_nodes else 'false',
     })
     cp['quake'].update({
         'api_key': api_key,

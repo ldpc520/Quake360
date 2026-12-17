@@ -250,7 +250,7 @@ def collect_nodes():
                 if c:
                     parts = c.split(':', 1)
                     udp_nodes.append({
-                        'name': name, 'ip_port': c,
+                        'name': name, 'ip_port': c, 'type': 'udp', 'task_id': tid,
                         'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
                         'multicast': info.get('multicast', ''),
                     })
@@ -261,7 +261,7 @@ def collect_nodes():
                 if c:
                     parts = c.split(':', 1)
                     hls_nodes.append({
-                        'name': name, 'ip_port': c,
+                        'name': name, 'ip_port': c, 'type': 'hls', 'task_id': tid,
                         'ip': parts[0], 'port': parts[1] if len(parts) > 1 else '',
                         'path': info.get('path', '').lstrip('/'),
                     })
@@ -541,6 +541,114 @@ def check_selected_nodes(measure_fn=None):
         _failover_lock.release()
 
 
+
+# ═══════════════════════════════════════════════════════
+#  测速超时节点移除（复测确认后删节点 + 禁用对应扫描任务）
+# ═══════════════════════════════════════════════════════
+def _remove_timeout_enabled():
+    try:
+        from config_manager import load_config, get_general_bool
+        return get_general_bool(load_config(), 'remove_timeout_nodes', True)
+    except Exception:
+        return True
+
+
+def _clear_selected(t, group):
+    """删除某分组已选记录（兼容旧带空格文件名的文件）。"""
+    target = re.sub(r'\s+', '', group)
+    if not os.path.isdir(DATA_DIR):
+        return
+    for fn in os.listdir(DATA_DIR):
+        if not fn.startswith(f'{t}_'):
+            continue
+        base = fn[len(t) + 1:]
+        stem = base[:-10] if base.endswith('_info.json') else base[:-4] if base.endswith('.txt') else None
+        if stem is not None and re.sub(r'\s+', '', stem) == target:
+            try:
+                os.remove(os.path.join(DATA_DIR, fn))
+            except OSError:
+                pass
+
+
+def remove_timeout_nodes(timed_out, latency_map=None):
+    """移除复测仍超时的节点：删节点结果文件、禁用对应扫描任务。
+
+    timed_out: ip_port 集合；latency_map: 本次测速 {ip_port: latency}，
+    已选节点被移除时据此切同组最快可用节点，无可用则清除已选。
+    只动与超时节点对应的任务，正常任务不碰。返回
+    {'removed':[...], 'switched':[...], 'cleared':[...]}。
+    """
+    latency_map = latency_map or {}
+    timed_out = set(timed_out or [])
+    result = {'removed': [], 'switched': [], 'cleared': []}
+    if not timed_out:
+        return result
+    udp_nodes, hls_nodes = collect_nodes()
+    all_nodes = udp_nodes + hls_nodes
+    targets = [n for n in all_nodes if n['ip_port'] in timed_out]
+    if not targets:
+        return result
+
+    # 1) 禁用对应扫描任务（保留任务，可在扫描任务页重新启用）
+    target_task_ids = {str(n.get('task_id')) for n in targets}
+    try:
+        tasks = load_tasks()
+        changed = False
+        for idx, fields in tasks:
+            if str(idx) in target_task_ids and str(fields.get('enabled', '')).lower() == 'yes':
+                fields['enabled'] = 'no'
+                changed = True
+        if changed:
+            save_tasks_to_config(tasks)
+    except Exception as e:
+        logger.warning('[timeout-remove] 禁用扫描任务失败: %s', e)
+
+    # 2) 删除节点结果文件（内容仍是该 ip_port 才删，防与扫描并发误删新结果）
+    for n in targets:
+        f = os.path.join(DATA_DIR, f"{n['type']}_ip_{n.get('task_id')}.txt")
+        try:
+            if os.path.exists(f) and open(f, encoding='utf-8').read().strip() == n['ip_port']:
+                os.remove(f)
+        except OSError as e:
+            logger.warning('[timeout-remove] 删除节点文件失败 %s: %s', f, e)
+        result['removed'].append({
+            'type': n['type'], 'group': n['name'],
+            'ip_port': n['ip_port'], 'task_id': n.get('task_id')})
+        logger.warning('[timeout-remove] 节点 %s（%s分组「%s」）测速复测仍超时，'
+                       '已移除并禁用扫描任务 Task%s',
+                       n['ip_port'], n['type'], n['name'], n.get('task_id'))
+
+    # 3) 已选节点被移除：切同组最快可用（本次测速有效），无可用清除已选
+    removed_set = {r['ip_port'] for r in result['removed']}
+    for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
+        for group, ip_port in get_all_selected(t).items():
+            if ip_port not in removed_set:
+                continue
+            candidates = [n for n in nodes
+                          if re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)
+                          and n['ip_port'] not in removed_set
+                          and (latency_map.get(n['ip_port']) is not None
+                               and latency_map[n['ip_port']] >= 0)]
+            candidates.sort(key=lambda n: latency_map[n['ip_port']])
+            if candidates:
+                best = candidates[0]
+                node_id = best.get('multicast') if t == 'udp' else best.get('path', '')
+                _write_selected(t, group, best['ip_port'], node_id)
+                entry = {'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                         'type': t, 'group': group, 'from': ip_port,
+                         'to': best['ip_port'], 'reason': 'timeout',
+                         'speed_ms': latency_map[best['ip_port']]}
+                _record_switch(entry)
+                result['switched'].append({**entry, 'id': node_id})
+                logger.warning('[timeout-remove] %s分组「%s」已选节点 %s 超时移除，'
+                               '自动切换到 %s', t, group, ip_port, best['ip_port'])
+            else:
+                _clear_selected(t, group)
+                result['cleared'].append({'type': t, 'group': group, 'from': ip_port})
+                logger.warning('[timeout-remove] %s分组「%s」已选节点 %s 超时移除，'
+                               '同组无可用节点，已清除已选', t, group, ip_port)
+    return result
+
 # ═══════════════════════════════════════════════════════
 #  统一导航外壳
 # ═══════════════════════════════════════════════════════
@@ -685,19 +793,23 @@ def panel():
         logged_in=_is_logged_in(), host=request.host)
     switches = recent_switches(5)
     if switches:
-        items = ''.join(
-            '<div style="font-size:12px;color:#666;padding:3px 0">'
-            + _html_escape(f"{e.get('time','')} 「{e.get('group','')}」"
-                           f"{e.get('from','')} → {e.get('to','')}"
-                           f"（原节点{e.get('reason','')}）")
-            + '</div>' for e in switches)
-        body += ('<div style="max-width:900px;margin:0 auto 20px;padding:12px 16px;'
-                 'background:#fff;border:1px solid #e3e8e3;border-radius:10px">'
-                 '<div style="font-size:13px;font-weight:600;color:#20a53a;margin-bottom:6px">'
-                 '最近自动切换</div>' + items + '</div>')
+        reason_cn = {'slow': '卡顿', 'broken': '断流', 'timeout': '超时'}
+        for e in switches:
+            e['reason_cn'] = reason_cn.get(e.get('reason'), '不可用')
+        body += render_template_string(SWITCH_HTML, switches=switches)
     return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/ipscan/panel'),
                                   body=body, host=request.host)
 
+
+
+SWITCH_HTML = r'''
+<div style="max-width:760px;margin:0 auto 20px;padding:12px 16px;background:#fff;border:1px solid #e3e8e3;border-radius:10px;box-sizing:border-box">
+  <div style="font-size:13px;font-weight:600;color:#20a53a;margin-bottom:6px">最近自动切换</div>
+  {% for e in switches %}
+  <div style="font-size:12px;color:#666;padding:3px 0;word-break:break-all;line-height:1.6">{{ e.time }} 「{{ e.group }}」{{ e.from }} → {{ e.to }}（原节点{{ e.reason_cn }}）</div>
+  {% endfor %}
+</div>
+'''
 
 # ═══════════════════════════════════════════════════════
 #  日志查看页
@@ -1030,9 +1142,11 @@ def api_speedtest():
     ip, port = ip_port.split(':', 1)
     latency = tcp_ping(ip, port)
     if latency < 0:
-        return jsonify(ok=True, ip_port=ip_port, latency=-1, text='超时')
-    else:
-        return jsonify(ok=True, ip_port=ip_port, latency=latency, text=f'{latency}ms')
+        latency = tcp_ping(ip, port)  # 复测确认，单次抖动不误删
+    if latency < 0:
+        removed = remove_timeout_nodes({ip_port}, {}) if _remove_timeout_enabled() else {}
+        return jsonify(ok=True, ip_port=ip_port, latency=-1, text='超时', **removed)
+    return jsonify(ok=True, ip_port=ip_port, latency=latency, text=f'{latency}ms')
 
 # ── API: 批量并发测速 ──
 @bp.route('/api/speedtest_batch', methods=['POST'])
@@ -1068,8 +1182,30 @@ def api_speedtest_batch():
                 'text': f'{latency}ms' if latency >= 0 else '超时'
             }
 
+    # 超时节点复测一次确认，单次网络抖动不误删
+    timed_out = [ip for ip in ip_ports if results_map.get(ip, {}).get('latency', -1) < 0]
+    if timed_out:
+        with ThreadPoolExecutor(max_workers=min(len(timed_out), 20)) as executor:
+            futures = {}
+            for ip_port in timed_out:
+                ip, port = ip_port.split(':', 1)
+                futures[executor.submit(tcp_ping, ip, port)] = ip_port
+            for future in as_completed(futures):
+                ip_port = futures[future]
+                try:
+                    latency = future.result()
+                except Exception:
+                    latency = -1
+                if latency >= 0:
+                    results_map[ip_port] = {'ip_port': ip_port, 'latency': latency,
+                                            'text': f'{latency}ms'}
     results = [results_map.get(ip, {'ip_port': ip, 'latency': -1, 'text': '超时'}) for ip in ip_ports]
-    return jsonify(ok=True, results=results)
+    removal = {}
+    still_out = {r['ip_port'] for r in results if r['latency'] < 0}
+    if still_out and _remove_timeout_enabled():
+        latency_map = {r['ip_port']: r['latency'] for r in results}
+        removal = remove_timeout_nodes(still_out, latency_map)
+    return jsonify(ok=True, results=results, **removal)
 
 # ═══════════════════════════════════════════════════════
 #  ★ 核心：流式代理
@@ -1203,6 +1339,29 @@ main{min-height:calc(100vh - 52px)}
 [data-theme="light"] .subtab{background:#fff;border-color:#e5e7eb;color:#6b7280}
 [data-theme="light"] .subtab:hover{border-color:#20a53a;color:#20a53a}
 [data-theme="light"] .subtab.active{background:linear-gradient(135deg,#20a53a 0%,#1a8a30 100%);color:#fff;border-color:transparent}
+/* ── 手机端：分组卡片按钮组换行到卡片内，不溢出 ── */
+.bar{box-sizing:border-box;max-width:100%;overflow:hidden}
+.bar-top{flex-wrap:wrap}
+.bar-top .gname{white-space:normal!important;word-break:break-all;min-width:0}
+.bar-top .gip{word-break:break-all}
+.bar-top .gbtns{flex-wrap:wrap;max-width:100%}
+.bar-top .gbtns .gbtn{white-space:nowrap}
+.bar-url{word-break:break-all}
+@media(max-width:560px){
+  .ct{padding:12px 10px 32px!important}
+  .bar{padding:10px 12px!important}
+  .bar-top{gap:6px!important}
+  .bar-top .gname{flex:1 1 auto;font-size:13px}
+  .bar-top .gip{flex:1 1 100%;order:3;padding-left:18px;white-space:normal!important;overflow:visible!important;text-overflow:clip!important}
+  .bar-top .gbtns{flex:1 1 100%;order:4;flex-shrink:1!important;gap:6px!important;padding-left:18px;box-sizing:border-box}
+  .bar-top .gbtns .gbtn{flex:0 1 auto;padding:6px 12px}
+  .bar-url{padding-left:18px!important}
+  .nc{flex-wrap:wrap;gap:8px;padding:12px}
+  .nc .ni{flex:1 1 55%}
+  .nc .name,.nc .ip,.nc .extra{word-break:break-all}
+  .nc .pick{padding:6px 14px;min-width:0}
+  .speed-bar{flex-wrap:wrap}
+}
 </style>
 </head>
 <body>
@@ -2066,11 +2225,11 @@ function renderBars(){
     var nodeId = info.id || (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
     var url = 'http://' + host + '/' + ct + '/' + g.replace(/\s+/g,'') + '/' + nodeId;
     h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
-    h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px">';
+    h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap">';
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
-    h += '<div class="gname" style="font-weight:600;color:var(--accent2);white-space:nowrap;font-size:13px">'+g+'</div>';
+    h += '<div class="gname" style="font-weight:600;color:var(--accent2);font-size:13px;word-break:break-all;min-width:0">'+g+'</div>';
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
-    h += '<div class="gbtns" style="display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap">';
+    h += '<div class="gbtns" style="display:flex;gap:8px;flex-wrap:wrap;max-width:100%">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
     if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')">清除</button>';
     h += '<a class="gbtn" href="'+(ct==='hls'?('/ipscan/tools?server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank">整套ID</a>';
@@ -2154,23 +2313,25 @@ function speedTestAll(){
     if (data.ok && data.results){
       for (var i=0;i<data.results.length;i++){ var r = data.results[i]; speedCache[r.ip_port] = {latency: r.latency, text: r.text}; }
     }
+    var removedCount = applyRemovedNodes(data);
     speedTesting = false;
     btn.style.opacity = '1';
     btn.textContent = '⚡ 重新测速';
     hint.textContent = '全部完成，最快 ' + getFastest() + ' | 点击可重新测速';
-    renderList();
-    toast('测速完成 (' + ns.length + ' 个节点)');
+    buildSubTabs();
+    renderAll();
+    toast(removedCount ? ('测速完成，已移除 ' + removedCount + ' 个超时节点') : ('测速完成 (' + ns.length + ' 个节点)'));
     /* ★ 自动切换（UDP/HLS 通用）：若已选节点测速失败,自动切到同分组最快有效节点 */
     autoSelectFailed(ct);
   })
   .catch(function(){
+    /* 请求本身失败（网络/服务异常）不判定节点超时，避免误切换/误删 */
     speedTesting = false;
     btn.style.opacity = '1';
     btn.textContent = '⚡ 一键测速';
     hint.textContent = '测速失败，请重试';
-    for (var i=0;i<ns.length;i++){ speedCache[ns[i].ip_port] = {latency: -1, text: '超时'}; }
+    for (var i=0;i<ns.length;i++){ delete speedCache[ns[i].ip_port]; }
     renderList();
-    autoSelectFailed(ct);
   });
 }
 
@@ -2213,6 +2374,28 @@ function autoSelectFailed(tt){
     }
     /* 无其它有效节点(单节点分组或同组全失效):不切换、不清除,保持原选择 */
   }
+}
+
+
+/* 服务端已移除复测超时的节点：同步本地列表/已选/Tab 计数 */
+function applyRemovedNodes(data){
+  if (!data || !data.removed || !data.removed.length) return 0;
+  var gone = {};
+  data.removed.forEach(function(r){ gone[r.type + '|' + r.ip_port] = true; delete speedCache[r.ip_port]; });
+  udpNodes = udpNodes.filter(function(n){ return !gone['udp|' + n.ip_port]; });
+  hlsNodes = hlsNodes.filter(function(n){ return !gone['hls|' + n.ip_port]; });
+  (data.switched || []).forEach(function(sw){
+    if (sw.type === 'udp'){ selUdp[sw.group] = sw.to; selInfoUdp[sw.group] = {ip_port: sw.to, id: sw.id, group: sw.group}; }
+    else { selHls[sw.group] = sw.to; selInfoHls[sw.group] = {ip_port: sw.to, id: sw.id, group: sw.group}; }
+  });
+  (data.cleared || []).forEach(function(cl){
+    if (cl.type === 'udp'){ delete selUdp[cl.group]; delete selInfoUdp[cl.group]; }
+    else { delete selHls[cl.group]; delete selInfoHls[cl.group]; }
+  });
+  var cnts = document.querySelectorAll('.tab .cnt');
+  if (cnts.length >= 2){ cnts[0].textContent = '(' + udpNodes.length + ')'; cnts[1].textContent = '(' + hlsNodes.length + ')'; }
+  if (subTab !== 'all' && !getFilteredNodes().length) subTab = 'all';
+  return data.removed.length;
 }
 
 function getFastest(){

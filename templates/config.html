@@ -94,6 +94,14 @@
           <input type="number" name="task_fail_threshold" value="{{ settings.task_fail_threshold }}" min="1" max="30" required>
           <small>默认 3 次；刚导入还没扫过的任务不会被禁用。</small>
         </label>
+        <label class="field checkbox-field">
+          <span>测速超时节点移除</span>
+          <span class="switch-line">
+            <input type="checkbox" name="remove_timeout_nodes" value="1" {% if settings.remove_timeout_nodes %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务（保留任务可重新启用）；已选节点被移除会自动切同组可用节点。</small>
+        </label>
         <label class="field">
           <span>每日验证小时</span>
           <input type="text" name="validate_hours" value="{{ settings.validate_hours }}" placeholder="3 或 3,15" required>
