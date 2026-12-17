@@ -54,13 +54,13 @@ app = Flask(__name__)
 # v1.2.5 导航整合后顶栏一层，旧 /ipscan/* 页面 302 跳新位置
 app.register_blueprint(ipscan_panel.bp)
 app.register_blueprint(ipscan_panel.play_bp)
-# 公开端点（v1.1.8）：根路径节点面板只公开查看/选节点/测速/整套ID，
+# 公开端点：根路径节点面板只公开查看/选节点/测速（整套列表已移后台），
 # 播放接口公开（播放器无法带登录态）；其余后台走统一登录/Token/CSRF
 _PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls')
 _PUBLIC_ENDPOINTS = _PLAY_ENDPOINTS + (
     'public_panel', 'node_panel', 'login', 'login_redirect', 'activate', 'static',
     'ipscan.panel_redirect', 'ipscan.api_select', 'ipscan.api_speedtest',
-    'ipscan.api_speedtest_batch', 'ipscan.group_ids', 'ipscan.health',
+    'ipscan.api_speedtest_batch', 'ipscan.health',
 )
 
 
@@ -464,7 +464,8 @@ def _render_config(settings, region_rows, source_rows, error=None, saved=False,
             msg=task_flash.get('msg', ''), msg_type=task_flash.get('msg_type', ''),
             task_form=task_flash.get('task_form'),
             task_open=bool(task_flash.get('task_open')))
-        tools_html = ipscan_panel.render_tools_body(request.args.get('server', ''))
+        tools_html = ipscan_panel.render_tools_body(
+            request.args.get('server', ''), request.args.get('ids_group', ''))
     html = render_template(
         'config.html', settings=settings, region_rows=region_rows,
         source_rows=source_rows, error=error, saved=saved, backup_ok=backup_ok,

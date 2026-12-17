@@ -775,8 +775,35 @@ def check_selected_nodes(measure_fn=None):
                 return run_measure(urls, timeout=timeout, window=window,
                                    slow_kbps=slow, concurrency=5,
                                    stall_seconds=stall)
+        # 无已选分组先自动选：用持续拉流判定选 valid 中健康分高/延迟低的
         udp_nodes, hls_nodes = collect_nodes()
         health = _db_health_map()
+        for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
+            selected0 = get_all_selected(t)
+            for group in get_groups(nodes):
+                if selected0.get(group):
+                    continue
+                members = [n for n in nodes
+                           if (n.get('group') or group_key(n['name'])) == group]
+                if not members:
+                    continue
+                try:
+                    results = measure_fn([_node_play_url(t, n) for n in members])
+                except Exception as e:
+                    logger.warning('[auto-select] %s %s 检测异常: %s', t, group, e)
+                    continue
+                candidates = [(n, r) for n, r in zip(members, results)
+                              if r.get('status') == 'valid']
+                if not candidates:
+                    continue
+                candidates.sort(key=lambda nr: (
+                    -health.get(nr[0]['ip_port'], 50),
+                    nr[1].get('speed_ms') or 999999))
+                best, best_res = candidates[0]
+                node_id = best.get('multicast') if t == 'udp' else best.get('path', '')
+                _write_selected(t, group, best['ip_port'], node_id)
+                logger.info('[auto-select] %s分组「%s」无已选，自动选择 %s',
+                            t, group, best['ip_port'])
         switches = []
         for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
             selected = get_all_selected(t)
@@ -960,6 +987,341 @@ def remove_timeout_nodes(timed_out, latency_map=None):
     return result
 
 # ═══════════════════════════════════════════════════════
+#  自动选择节点（无已选时自动选最快可用，面板不再有「清除」）
+# ═══════════════════════════════════════════════════════
+_auto_select_attempt = {}
+_auto_select_lock = threading.Lock()
+
+
+def auto_select_missing(ping_fn=None, force=False):
+    """每分组确保有已选：无已选的分组 TCP 测速选最快可用节点写入。
+
+    面板加载/扫描完成/测速后触发；全组超时则不硬选死节点，60 秒内
+    不重复测（force 可跳过节流）。手动「选择」保留，用户指定后
+    本函数不会覆盖已有已选。返回新选记录列表。
+    """
+    ping = ping_fn or tcp_ping
+    udp_nodes, hls_nodes = collect_nodes()
+    picked = []
+    with _auto_select_lock:
+        for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
+            selected = get_all_selected(t)
+            for group in get_groups(nodes):
+                if selected.get(group):
+                    continue
+                members = [n for n in nodes
+                           if (n.get('group') or group_key(n['name'])) == group]
+                if not members:
+                    continue
+                key = (t, group)
+                now = time.time()
+                if not force and now - _auto_select_attempt.get(key, 0) < 60:
+                    continue
+                _auto_select_attempt[key] = now
+                lat = {}
+                with ThreadPoolExecutor(max_workers=min(len(members), 20)) as ex:
+                    futs = {ex.submit(ping, n['ip'], n['port']): n
+                            for n in members}
+                    for fut in as_completed(futs):
+                        try:
+                            lat[futs[fut]['ip_port']] = fut.result()
+                        except Exception:
+                            lat[futs[fut]['ip_port']] = -1
+                usable = [n for n in members if lat.get(n['ip_port'], -1) >= 0]
+                if not usable:
+                    logger.warning('[auto-select] %s分组「%s」无可用节点，暂无已选',
+                                   t, group)
+                    continue
+                usable.sort(key=lambda n: lat[n['ip_port']])
+                best = usable[0]
+                node_id = best.get('multicast') if t == 'udp' else best.get('path', '')
+                _write_selected(t, group, best['ip_port'], node_id)
+                picked.append({'type': t, 'group': group,
+                               'ip_port': best['ip_port'],
+                               'latency': lat[best['ip_port']]})
+                logger.info('[auto-select] %s分组「%s」无已选，自动选择最快节点 %s（%sms）',
+                            t, group, best['ip_port'], lat[best['ip_port']])
+    return picked
+
+
+# ═══════════════════════════════════════════════════════
+#  组播ID自动获取（公开仓库拉取 + 已选节点实测过滤，本地列表兜底）
+# ═══════════════════════════════════════════════════════
+_AUTO_META_FILE = os.path.join(M3U_DIR, '.auto_meta.json')
+_refreshing_groups = set()
+_refresh_lock = threading.Lock()
+_AUTO_FETCH_INTERVAL = 6 * 3600  # 无列表自动获取的尝试间隔（秒）
+
+
+def _load_auto_meta():
+    try:
+        with open(_AUTO_META_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_auto_meta(meta):
+    try:
+        os.makedirs(M3U_DIR, exist_ok=True)
+        tmp = _AUTO_META_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _AUTO_META_FILE)
+    except OSError as e:
+        logger.warning('[mcast-ids] 保存自动获取状态失败: %s', e)
+
+
+def _group_list_path(group):
+    return os.path.join(M3U_DIR, _safe_filename(group) + '.txt')
+
+
+def _read_group_list(group):
+    """本地列表 -> [(频道名, 组播ID:端口)]，无文件返回 []。"""
+    path = _group_list_path(group)
+    if not os.path.exists(path):
+        return []
+    out = []
+    try:
+        for line in open(path, encoding='utf-8', errors='ignore'):
+            line = line.strip()
+            if not line or ',' not in line:
+                continue
+            name, url = line.split(',', 1)
+            m = re.search(r'/udp/(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})', url)
+            if m:
+                out.append((name.strip(), m.group(1)))
+    except OSError:
+        return []
+    return out
+
+
+def multicast_id_status():
+    """各 UDP 分组组播ID列表状态（工具箱后台展示）：来源/频道数/更新时间。
+
+    分组来自当前 UDP 节点分组 + 本地已有列表文件（手动旧列表保留展示）。
+    """
+    import multicast_ids
+    udp_nodes, _ = collect_nodes()
+    groups = list(get_groups(udp_nodes))
+    if os.path.isdir(M3U_DIR):
+        for fn in sorted(os.listdir(M3U_DIR)):
+            if fn.endswith('.txt') and fn[:-4] not in groups:
+                groups.append(fn[:-4])
+    meta = _load_auto_meta()
+    selected = get_all_selected('udp')
+    sel_hls = get_all_selected('hls')
+    items = []
+    for group in groups:
+        path = _group_list_path(group)
+        exists = os.path.exists(path)
+        m = meta.get(group) or {}
+        items.append({
+            'group': group,
+            'exists': exists,
+            'channels': len(_read_group_list(group)) if exists else 0,
+            'source': m.get('source') or ('本地已有列表' if exists else ''),
+            'updated_at': m.get('updated_at') or (
+                datetime.fromtimestamp(os.path.getmtime(path)).strftime(
+                    '%Y-%m-%d %H:%M:%S') if exists else ''),
+            'error': m.get('error', ''),
+            'refreshing': group in _refreshing_groups,
+            'has_source': bool(multicast_ids.sources_for_group(group)),
+            'selected': selected.get(group, ''),
+            'kind': 'multicast',
+        })
+    # 酒店指纹组：频道表来自已采集明细，同样可查看/导出整套
+    hotel_groups = {}
+    for ip_port, info in _hotel_fp_map().items():
+        hotel_groups.setdefault(info['group'], []).append((ip_port, info))
+    _, hls_nodes = collect_nodes()
+    for n in hls_nodes:
+        if n.get('hotel_group'):
+            hotel_groups.setdefault(n['group'], [])
+    for group in sorted(hotel_groups):
+        members = hotel_groups[group]
+        channels = max((i.get('channel_count') or 0) for _, i in members) if members else 0
+        items.append({
+            'group': group, 'exists': channels > 0, 'channels': channels,
+            'source': '酒店频道表指纹（已采集明细）',
+            'updated_at': '', 'error': '', 'refreshing': False,
+            'has_source': False, 'selected': sel_hls.get(group, ''),
+            'kind': 'hotel', 'hotels': len(members),
+        })
+    return items
+
+
+def refresh_group_list(group, fetch_fn=None, validate_fn=None):
+    """自动获取某分组组播ID列表：拉公开源 -> 已选/最快节点逐条实测
+    （同主机限并发 3 + 失败串行重试，validator 机制）-> 只存通的。
+
+    成功且实测有结果才覆盖本地列表（覆盖前备份 .bak）；拉取失败/
+    全测不通保留旧表，断源时本地列表继续可用。返回状态 dict。
+    """
+    import multicast_ids
+    group = group_key(group)
+    meta = _load_auto_meta()
+    entry = dict(meta.get(group) or {})
+    entry['last_attempt'] = time.time()
+    channels, source, error = multicast_ids.fetch_group_channels(
+        group, fetch_fn=fetch_fn)
+    if error or not channels:
+        entry['error'] = error or '公开源解析到 0 个频道'
+        meta[group] = entry
+        _save_auto_meta(meta)
+        logger.warning('[mcast-ids] 分组「%s」自动获取失败，保留本地列表: %s',
+                       group, entry['error'])
+        return {'ok': False, 'group': group, 'error': entry['error'],
+                'channels': len(_read_group_list(group))}
+    # 实测节点：已选优先，无已选先自动选最快
+    auto_select_missing()
+    node = get_selected_group('udp', group)
+    if not node:
+        entry['error'] = '分组暂无可用节点，无法实测频道（列表未更新）'
+        meta[group] = entry
+        _save_auto_meta(meta)
+        return {'ok': False, 'group': group, 'error': entry['error'],
+                'channels': len(_read_group_list(group))}
+    # 同组播ID只测一次（同名备线/异名同ID共享结果）
+    uniq_ids = sorted({cid for _, cid in channels})
+    urls = [f'http://{node}/udp/{cid}' for cid in uniq_ids]
+    if validate_fn is not None:
+        results = validate_fn(urls)
+    else:
+        from validator import run_validation
+        results = run_validation(urls, timeout=5, concurrency=20)
+    ok_ids = {cid for cid, res in zip(uniq_ids, results)
+              if (res[0] if isinstance(res, (tuple, list)) else res)}
+    kept = [(name, cid) for name, cid in channels if cid in ok_ids]
+    if not kept:
+        entry['error'] = (f'公开源 {source} 共 {len(channels)} 个频道，'
+                          f'用节点 {node} 实测全部不通，保留本地列表')
+        meta[group] = entry
+        _save_auto_meta(meta)
+        logger.warning('[mcast-ids] %s', entry['error'])
+        return {'ok': False, 'group': group, 'error': entry['error'],
+                'channels': len(_read_group_list(group))}
+    os.makedirs(M3U_DIR, exist_ok=True)
+    path = _group_list_path(group)
+    if os.path.exists(path):
+        try:
+            shutil.copyfile(path, path + '.bak')
+        except OSError:
+            pass
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        for name, cid in kept:
+            f.write(f'{name},http://ip:prot/udp/{cid}\n')
+    os.replace(tmp, path)
+    entry.update({'source': source, 'channels': len(kept),
+                  'total': len(channels), 'node': node, 'error': '',
+                  'updated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+    meta[group] = entry
+    _save_auto_meta(meta)
+    logger.info('[mcast-ids] 分组「%s」组播ID自动获取完成：源 %s，'
+                '实测通过 %d/%d 个频道（节点 %s）',
+                group, source, len(kept), len(channels), node)
+    return {'ok': True, 'group': group, 'source': source,
+            'channels': len(kept), 'total': len(channels), 'node': node}
+
+
+def _refresh_group_async(group):
+    with _refresh_lock:
+        if group in _refreshing_groups:
+            return False
+        _refreshing_groups.add(group)
+
+    def _run():
+        try:
+            refresh_group_list(group)
+        except Exception as e:
+            logger.warning('[mcast-ids] 分组「%s」后台刷新异常: %s', group, e)
+        finally:
+            with _refresh_lock:
+                _refreshing_groups.discard(group)
+
+    threading.Thread(target=_run, daemon=True,
+                     name=f'mcast-ids-{group}').start()
+    return True
+
+
+def ensure_group_lists():
+    """分组无本地列表时后台自动获取一次（尝试间隔 6 小时，不阻塞页面）。"""
+    import multicast_ids
+    udp_nodes, _ = collect_nodes()
+    meta = _load_auto_meta()
+    started = []
+    for group in get_groups(udp_nodes):
+        if os.path.exists(_group_list_path(group)):
+            continue
+        if not multicast_ids.sources_for_group(group):
+            continue
+        last = (meta.get(group) or {}).get('last_attempt') or 0
+        if time.time() - last < _AUTO_FETCH_INTERVAL:
+            continue
+        if _refresh_group_async(group):
+            started.append(group)
+    return started
+
+
+def hotel_group_lines(group, host):
+    """酒店指纹组整套频道 [(频道名, 代理地址)]。
+
+    频道表来自已选酒店（无已选先自动选/取组内第一家）的已采集明细，
+    默认用已有状态（优先 valid 频道，全失效则展示全部明细），
+    导出前不逐条实测。地址走代理 /hls/酒店组-xxxx/<原路径>，
+    已选酒店切换后播放器地址不变、节目不错位。
+    """
+    auto_select_missing()
+    node = get_selected_group('hls', group)
+    if not node:
+        members = [ip for ip, info in _hotel_fp_map().items()
+                   if info['group'] == group]
+        node = sorted(members)[0] if members else None
+    if not node or ':' not in node:
+        return []
+    ip, port = node.rsplit(':', 1)
+    try:
+        import db as _db
+        rows = _db.get_hotel_channels(ip, int(port), valid_only=True)
+        if not rows:
+            rows = _db.get_hotel_channels(ip, int(port), valid_only=False)
+    except Exception as e:
+        logger.warning('[hotel-ids] 读取酒店频道明细失败 %s: %s', node, e)
+        return []
+    from urllib.parse import urlparse
+    lines = []
+    seen = set()
+    for r in rows:
+        name = (r.get('channel') or '').strip()
+        parsed = urlparse(r.get('play_url') or '')
+        path = (parsed.path or '').lstrip('/')
+        if parsed.query:
+            path += '?' + parsed.query
+        if not name or not path or (name, path) in seen:
+            continue
+        seen.add((name, path))
+        lines.append((name, f'http://{host}/hls/{group}/{path}'))
+    return lines
+
+
+def group_full_lines(group, host):
+    """整套地址行 [(频道名, 代理地址)]，组播与酒店指纹组统一代理地址。
+
+    组播：http://host/udp/<分组>/<组播ID>；酒店：
+    http://host/hls/酒店组-xxxx/<频道路径>。套当前已选节点播放，
+    已选自动切换后地址不变。
+    """
+    group = re.sub(r'\s+', '', str(group or ''))
+    if _is_hotel_group(group):
+        return hotel_group_lines(group, host)
+    group = group_key(group)
+    return [(name, f'http://{host}/udp/{group}/{cid}')
+            for name, cid in _read_group_list(group)]
+
+
+# ═══════════════════════════════════════════════════════
 #  统一导航外壳
 # ═══════════════════════════════════════════════════════
 NAV_CSS = r'''
@@ -1090,6 +1452,13 @@ def panel_redirect():
 def panel():
     if not session.get('csrf_token'):
         session['csrf_token'] = secrets.token_hex(16)
+    # 无已选自动选最快可用（不再有清除，不会出现无已选）；
+    # 分组无组播ID列表时后台自动获取（不阻塞面板）
+    try:
+        auto_select_missing()
+        ensure_group_lists()
+    except Exception as e:
+        logger.warning('[panel] 自动选择/组播ID自动获取触发失败: %s', e)
     udp_nodes, hls_nodes = collect_nodes()
     udp_groups = get_groups(udp_nodes)
     hls_groups = get_groups(hls_nodes)
@@ -1185,64 +1554,15 @@ def clear_log():
 
 
 # ═══════════════════════════════════════════════════════
-#  整套 ID 页面
+#  整套 ID（已移后台工具箱查看/导出，旧入口跳转）
 # ═══════════════════════════════════════════════════════
 @bp.route('/ids/<group>')
 def group_ids(group):
-    """整套 ID：按统一分组（省份+运营商）匹配组播ID列表，套当前选中节点。
-
-    分组已统一为「广东电信」直接套 组播ID/广东电信.txt；旧城市名
-    （广东梅州电信等）入口同样映射到统一分组。列表里的
-    http://ip:prot/udp/... 替换为 http://选中节点ip:port/udp/...
-    """
-    if not session.get('csrf_token'):
-        session['csrf_token'] = secrets.token_hex(16)
-    group = group_key(group)  # 旧城市名入口映射到统一分组
-    # 1) 找列表文件：统一分组同名优先，其次省份(前2字)+运营商(文件名后半)匹配
-    file_path = os.path.join(M3U_DIR, f'{group}.txt')
-    matched = group if os.path.exists(file_path) else None
-    if not matched and os.path.isdir(M3U_DIR):
-        for fn in sorted(os.listdir(M3U_DIR)):
-            if not fn.endswith('.txt'):
-                continue
-            stem = fn[:-4]
-            if len(stem) >= 4 and group.startswith(stem[:2]) and stem[2:] in group:
-                matched = stem
-                file_path = os.path.join(M3U_DIR, fn)
-                break
-    if not matched:
-        body = render_template_string(IDS_HTML,
-            group=group, lines=[], error=f'未找到「{group}」对应的组播ID列表（按省份+运营商匹配，如广东梅州电信→广东电信.txt），请把列表放进 data/ipscan/组播ID/',
-            host=request.host)
-        return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                      nav=nav_bar('/panel'), body=body, host=request.host)
-
-    # 2) 当前选中节点 ip:port（没有选中则用该分组第一个节点）
-    ip_port = get_selected_group('udp', group)
-    if not ip_port:
-        udp_nodes, _ = collect_nodes()
-        node = next((n for n in udp_nodes
-                     if (n.get('group') or group_key(n['name'])) == group), None)
-        ip_port = node['ip_port'] if node else None
-    if not ip_port:
-        body = render_template_string(IDS_HTML,
-            group=group, lines=[], error=f'分组「{group}」还没有可用节点，请先在节点面板选择一个节点',
-            host=request.host)
-        return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                      nav=nav_bar('/panel'), body=body, host=request.host)
-
-    lines = []
-    with open(file_path, encoding='utf-8') as f:
-        for line in f:
-            line = line.rstrip('\n')
-            if not line.strip():
-                continue
-            lines.append(line.replace('ip:prot', ip_port).replace('ip:port', ip_port))
-
-    body = render_template_string(IDS_HTML,
-        group=f'{group}（套用 {matched}.txt · {ip_port}）', lines=lines, error='', host=request.host)
-    return render_template_string(LAYOUT, title=f'整套 ID - {group}',
-                                  nav=nav_bar('/panel'), body=body, host=request.host)
+    """旧整套ID地址兼容：跳后台工具箱组播ID页（需登录，旧链接不 404）。"""
+    from urllib.parse import quote
+    group = group_key(group)
+    return redirect('/config?tab=tools&ids_group=' + quote(group, safe=''),
+                    code=302)
 
 
 # ═══════════════════════════════════════════════════════
@@ -1461,17 +1781,6 @@ def api_select():
                    f, ensure_ascii=False)
     return jsonify(ok=True, type=t, group=group, ip_port=ip_port, id=node_id)
 
-# ── API: 清除（按分组清除） ──
-@bp.route('/api/clear', methods=['POST'])
-def api_clear():
-    t = request.args.get('type', '')
-    group = request.args.get('group', '')
-    if t not in ('udp', 'hls'):
-        return jsonify(ok=False, error='invalid type'), 400
-    group = _resolve_group(t, group)
-    _clear_selected(t, group)  # 当前分组 + 旧组名文件一并清
-    return jsonify(ok=True, type=t, group=group)
-
 # ── API: 节点测速（单个） ──
 @bp.route('/api/speedtest')
 def api_speedtest():
@@ -1490,6 +1799,7 @@ def api_speedtest():
         latency = tcp_ping(ip, port)  # 复测确认，单次抖动不误删
     if latency < 0:
         removed = remove_timeout_nodes({ip_port}, {}) if _remove_timeout_enabled() else {}
+        removed['auto_selected'] = auto_select_missing(force=True)
         return jsonify(ok=True, ip_port=ip_port, latency=-1, text='超时', **removed)
     return jsonify(ok=True, ip_port=ip_port, latency=latency, text=f'{latency}ms')
 
@@ -1550,6 +1860,8 @@ def api_speedtest_batch():
     if still_out and _remove_timeout_enabled():
         latency_map = {r['ip_port']: r['latency'] for r in results}
         removal = remove_timeout_nodes(still_out, latency_map)
+    # 无已选分组自动选最快可用（失效移除后不留无已选）
+    removal['auto_selected'] = auto_select_missing(force=True)
     return jsonify(ok=True, results=results, **removal)
 
 # ═══════════════════════════════════════════════════════
@@ -2305,36 +2617,6 @@ if(scanTabActive) window.scrollTo(0, document.body.scrollHeight);
 </script>
 '''
 
-IDS_HTML = r'''
-<div class="ct" style="max-width:860px;margin:0 auto;padding:16px 12px 40px">
-<a class="back" href="/panel" style="display:inline-flex;margin-bottom:14px;font-size:13px;color:var(--accent);text-decoration:none">← 返回面板</a>
-<h1 style="font-size:18px;text-align:center;margin-bottom:6px;color:var(--text)">整套 ID <span style="color:var(--accent)">{{ group }}</span></h1>
-<p class="sub" style="text-align:center;font-size:12px;color:var(--dim);margin-bottom:16px">把文件中的 ip:prot 替换为当前代理地址</p>
-
-{% if error %}
-<p class="error" style="color:var(--danger);font-size:13px;text-align:center;padding:30px">{{ error }}</p>
-{% else %}
-<div class="card" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:14px">
-<div class="actions" style="display:flex;gap:10px;justify-content:flex-end;margin-bottom:12px">
-  <span class="count" style="font-size:12px;color:var(--dim);margin-right:auto">共 {{ lines|length }} 条</span>
-  <button class="btn btn-primary" onclick="copyAll()" style="font-size:12px;padding:6px 14px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer">复制全部</button>
-</div>
-<pre id="content" style="font-family:'Consolas',monospace;font-size:12px;line-height:1.8;white-space:pre-wrap;word-break:break-all;color:var(--text)">{% for line in lines %}<div class="line" style="display:flex;gap:10px;align-items:flex-start;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.04)"><span class="line-num" style="color:var(--dim);font-size:11px;min-width:30px;text-align:right;padding-top:1px;flex-shrink:0">{{ loop.index }}</span><span class="line-content" style="flex:1">{{ line }}</span></div>{% endfor %}</pre>
-</div>
-{% endif %}
-</div>
-<div class="toast" id="toast" style="position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:var(--accent2);color:#fff;padding:10px 24px;border-radius:20px;font-size:13px;z-index:999;opacity:0;transition:opacity .3s;pointer-events:none">已复制</div>
-<script>
-function copyAll(){
-  var text = '';
-  document.querySelectorAll('#content .line-content').forEach(function(el){ text += el.textContent + '\n'; });
-  if (navigator.clipboard){ navigator.clipboard.writeText(text.trim()).then(showToast); }
-  else { var ta=document.createElement('textarea'); ta.value=text.trim(); document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); showToast(); }
-}
-function showToast(){ var t=document.getElementById('toast'); t.classList.add('show'); t.style.opacity=1; setTimeout(function(){t.style.opacity=0;},2000); }
-</script>
-'''
-
 PANEL_HTML = r'''
 <div class="ct" style="max-width:760px;margin:0 auto;padding:16px 12px 40px">
 <h1 style="font-size:18px;text-align:center;margin-bottom:4px;color:var(--text)">IPTV <span style="color:var(--accent)">节点面板</span></h1>
@@ -2377,7 +2659,6 @@ var selInfoUdp = {{ sel_info_udp|tojson|safe }};
 var selInfoHls = {{ sel_info_hls|tojson|safe }};
 var hlsGroupMeta = {{ hls_group_meta|tojson|safe }};
 var host = '{{ host }}';
-var loggedIn = {{ 'true' if logged_in else 'false' }};
 var ct = 'udp';
 var subTab = 'all';
 
@@ -2457,49 +2738,6 @@ function pick(ipPort){
     });
 }
 
-function clearGroup(group){
-  fetch('/ipscan/api/clear?type='+ct+'&group='+encodeURIComponent(group), {method:'POST'})
-    .then(function(r){return r.json()})
-    .then(function(data){
-      if (data.ok){
-        /* ★ 清除前若同分组有其它(非当前已选)测速有效节点,自动切换到最快的那一个 (UDP/HLS 通用,不直接清空) */
-        var best = null, bestLat = Infinity;
-        var allNodes = nodesFor(ct);
-        var curSel = selFor(ct)[group];
-        for (var i=0;i<allNodes.length;i++){
-          var n = allNodes[i];
-          if ((n.group||n.name) !== group) continue;
-          if (n.ip_port === curSel) continue;   /* 排除当前已选节点本身 */
-          var c = speedCache[n.ip_port];
-          if (!c || c.testing || c.latency < 0) continue;
-          if (c.latency < bestLat){ bestLat = c.latency; best = n; }
-        }
-        if (best){
-          var selObj = selFor(ct);
-          var infoObj = selInfoFor(ct);
-          selObj[group] = best.ip_port;
-          var nodeId = ct==='udp' ? (best.multicast || '239.77.0.1:5146') : (best.path || '');
-          infoObj[group] = {ip_port: best.ip_port, id: nodeId, group: group};
-          fetch('/ipscan/api/select?type='+ct+'&ip_port='+encodeURIComponent(best.ip_port)+
-                '&id='+encodeURIComponent(nodeId)+'&group='+encodeURIComponent(group), {method:'POST'})
-            .then(function(r2){return r2.json()}).then(function(d2){
-              if (d2.ok){
-                buildSubTabs(); renderAll();
-                toast('['+group+'] 已自动切换到 '+best.ip_port+' ('+bestLat+'ms)');
-              }
-            });
-          return;
-        }
-        /* 无备用:执行原清除逻辑 */
-        if (ct === 'udp'){ delete selUdp[group]; delete selInfoUdp[group]; }
-        else { delete selHls[group]; delete selInfoHls[group]; }
-        buildSubTabs();
-        renderAll();
-        toast('已清除 [' + ct.toUpperCase() + '] ' + group);
-      }
-    });
-}
-
 function copyUrlForGroup(group){
   var info = selInfoFor(ct)[group];
   var selObj = selFor(ct);
@@ -2539,8 +2777,6 @@ function renderBars(){
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
     h += '<div class="gbtns" style="display:flex;gap:8px;flex-wrap:wrap;max-width:100%">';
     h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
-    if (loggedIn) h += '<button class="gbtn clear" onclick="clearGroup(\''+g.replace(/'/g,"\\'")+'\')">清除</button>';
-    h += '<a class="gbtn" href="'+(ct==='hls'?('/config?tab=tools&server='+encodeURIComponent(ipPort)):('/ipscan/ids/'+g.replace(/\s+/g,'')))+'" target="_blank">整套ID</a>';
     h += '</div></div>';
     h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
     h += '</div>';
@@ -2651,6 +2887,28 @@ function autoSelectFailed(tt){
   var selObj = selFor(tt);
   var infoObj = selInfoFor(tt);
   var nodes = nodesFor(tt);
+  /* 无已选分组：自动选同组测速最快可用（面板无清除，不留无已选） */
+  var allGroups = groupsFor(tt);
+  for (var gi=0;gi<allGroups.length;gi++){
+    let g0 = allGroups[gi];
+    if (selObj[g0]) continue;
+    let best0 = null, bestLat0 = Infinity;
+    for (var gj=0;gj<nodes.length;gj++){
+      if ((nodes[gj].group||nodes[gj].name) !== g0) continue;
+      var sc0 = speedCache[nodes[gj].ip_port];
+      if (!sc0 || sc0.testing || sc0.latency < 0) continue;
+      if (sc0.latency < bestLat0){ bestLat0 = sc0.latency; best0 = nodes[gj]; }
+    }
+    if (best0){
+      var nid0 = tt==='udp' ? (best0.multicast || '') : (best0.path || '');
+      selObj[g0] = best0.ip_port;
+      infoObj[g0] = {ip_port: best0.ip_port, id: nid0, group: g0};
+      fetch('/ipscan/api/select?type='+tt+'&ip_port='+encodeURIComponent(best0.ip_port)+
+            '&id='+encodeURIComponent(nid0)+'&group='+encodeURIComponent(g0), {method:'POST'})
+        .then(function(r){return r.json()})
+        .then(function(data){ if (data.ok){ buildSubTabs(); renderAll(); } });
+    }
+  }
   var groups = Object.keys(selObj);
   for (var i=0;i<groups.length;i++){
     let g = groups[i];
@@ -2697,6 +2955,10 @@ function applyRemovedNodes(data){
   (data.switched || []).forEach(function(sw){
     if (sw.type === 'udp'){ selUdp[sw.group] = sw.to; selInfoUdp[sw.group] = {ip_port: sw.to, id: sw.id, group: sw.group}; }
     else { selHls[sw.group] = sw.to; selInfoHls[sw.group] = {ip_port: sw.to, id: sw.id, group: sw.group}; }
+  });
+  (data.auto_selected || []).forEach(function(p){
+    if (p.type === 'udp'){ selUdp[p.group] = p.ip_port; }
+    else { selHls[p.group] = p.ip_port; }
   });
   (data.cleared || []).forEach(function(cl){
     if (cl.type === 'udp'){ delete selUdp[cl.group]; delete selInfoUdp[cl.group]; }
@@ -2784,6 +3046,8 @@ def _run_single_scan():
             auto_disable=_s['auto_disable'],
         ))
         logger.info("[trigger] ✅ 手动触发扫描完成 | %s", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        auto_select_missing(force=True)
+        ensure_group_lists()
         loop.close()
     except Exception as e:
         logger.error("[trigger] 手动扫描异常: %s", e, exc_info=True)
@@ -2824,6 +3088,8 @@ def _run_scanner_loop():
         history_ip_file=os.path.join(output_dir, 'history_ip.txt'),
         scan_interval=SCAN_INTERVAL,
         settings_provider=_task_cleanup_settings,
+        on_round_done=lambda: (auto_select_missing(force=True),
+                               ensure_group_lists()),
     ))
 
 
@@ -3058,13 +3324,20 @@ def lookup_ip_info(ip):
 
 
 # ── 工具箱（已并入配置页 TAB）──
-def render_tools_body(server=''):
-    """工具箱 body，嵌入配置页「工具箱」TAB。"""
+def render_tools_body(server='', ids_group=''):
+    """工具箱 body，嵌入配置页「工具箱」TAB。
+
+    ids_group 给定时（旧整套ID链接跳转）自动打开组播ID页并查看该分组。
+    """
     server = (server or '').strip()
     if server and not re.match(r'^[\w.\-\[\]:]+$', server):
         server = ''
-    return render_template_string(TOOLS_HTML, autotab='', autoserver=server,
-                                  hint='', host=request.host)
+    ids_group = re.sub(r'\s+', '', str(ids_group or ''))
+    if ids_group and not _is_hotel_group(ids_group):
+        ids_group = group_key(ids_group)
+    return render_template_string(
+        TOOLS_HTML, autotab='m3u' if ids_group else '',
+        autoserver=server, ids_group=ids_group, hint='', host=request.host)
 
 
 @bp.route('/tools')
@@ -3154,86 +3427,72 @@ def api_iptv_query():
 # ═══════════════════════════════════════════════════════════════════════════════
 #  TOOLS_HTML — 四大工具前端（对标原版 ip_Sjzbm UI）
 # ═══════════════════════════════════════════════════════════════════════════════
-# ── 组播 ID 文件夹管理 API（工具箱「组播ID管理」TAB）──
-
-def _safe_m3u_path(name):
-    """校验文件名安全性，返回绝对路径；非法返回 None。仅允许 M3U_DIR 下的 .txt 文件。"""
-    if not name:
-        return None
-    base = os.path.basename(name)
-    if not base or base in ('.', '..'):
-        return None
-    if '/' in name or '\\' in name or not base.lower().endswith('.txt'):
-        return None
-    p = os.path.abspath(os.path.join(M3U_DIR, base))
-    m3u_root = os.path.abspath(M3U_DIR)
-    if p != m3u_root and not p.startswith(m3u_root + os.sep):
-        return None
-    return p
-
-
+# ── 组播ID自动获取 API（工具箱「组播ID」TAB，后台登录后可用）──
 @bp.route('/api/multicast_ids')
 def api_multicast_ids():
+    """各分组列表状态：来源/频道数/更新时间/刷新中/已选节点。"""
     try:
-        items = []
-        for fn in sorted(os.listdir(M3U_DIR)):
-            fp = os.path.join(M3U_DIR, fn)
-            if os.path.isfile(fp) and fn.lower().endswith('.txt'):
-                try:
-                    lines = sum(1 for _ in open(fp, encoding='utf-8', errors='ignore'))
-                except Exception:
-                    lines = 0
-                items.append({
-                    'name': fn,
-                    'lines': lines,
-                    'size': os.path.getsize(fp),
-                    'mtime': int(os.path.getmtime(fp)),
-                })
-        return jsonify(ok=True, files=items)
+        return jsonify(ok=True, items=multicast_id_status())
     except Exception as e:
         return jsonify(ok=False, error=str(e)), 500
 
 
-@bp.route('/api/multicast_id', methods=['GET', 'DELETE'])
-def api_multicast_id_file():
-    name = request.args.get('name', '').strip()
-    fp = _safe_m3u_path(name)
-    if not fp:
-        return jsonify(ok=False, error='非法的文件名'), 400
-    if request.method == 'GET':
-        if not os.path.exists(fp):
-            return jsonify(ok=False, error='文件不存在'), 404
-        try:
-            with open(fp, encoding='utf-8') as f:
-                content = f.read()
-            return jsonify(ok=True, name=name, content=content)
-        except Exception as e:
-            return jsonify(ok=False, error=str(e)), 500
-    if not os.path.exists(fp):
-        return jsonify(ok=False, error='文件不存在'), 404
-    try:
-        os.remove(fp)
-        return jsonify(ok=True, msg='已删除 ' + name)
-    except Exception as e:
-        return jsonify(ok=False, error=str(e)), 500
-
-
-@bp.route('/api/multicast_id', methods=['POST'])
-def api_multicast_id_save():
+@bp.route('/api/multicast_ids/refresh', methods=['POST'])
+def api_multicast_ids_refresh():
+    """立即刷新某分组（后台线程拉取+实测，状态接口轮询进度）。"""
     data = request.get_json(silent=True) or {}
-    name = (data.get('name') or '').strip()
-    content = data.get('content', '')
-    if content is None:
-        content = ''
-    fp = _safe_m3u_path(name)
-    if not fp:
-        return jsonify(ok=False, error='非法的文件名（仅支持 .txt）'), 400
-    try:
-        with open(fp, 'w', encoding='utf-8') as f:
-            f.write(str(content))
-        return jsonify(ok=True, msg='已保存 ' + name, name=name)
-    except Exception as e:
-        return jsonify(ok=False, error=str(e)), 500
+    group = group_key(data.get('group') or request.args.get('group', ''))
+    if not group:
+        return jsonify(ok=False, error='缺少分组'), 400
+    import multicast_ids
+    if not multicast_ids.sources_for_group(group):
+        return jsonify(ok=False,
+                       error=f'分组「{group}」无公开组播源，无法自动获取'), 400
+    started = _refresh_group_async(group)
+    return jsonify(ok=True, group=group, started=started,
+                   msg='已开始刷新（拉取公开源并逐条实测）' if started
+                   else '该分组正在刷新中')
+
+
+@bp.route('/api/multicast_ids/view')
+def api_multicast_ids_view():
+    """后台查看整套地址：套当前已选节点。"""
+    group = re.sub(r'\s+', '', request.args.get('group', ''))
+    if not _is_hotel_group(group):
+        group = group_key(group)
+    lines = group_full_lines(group, request.host)
+    selected = (get_selected_group('hls', group) if _is_hotel_group(group)
+                else get_selected_group('udp', group)) or ''
+    return jsonify(ok=True, group=group, selected=selected,
+                   lines=[{'name': n, 'url': u} for n, u in lines])
+
+
+@bp.route('/api/multicast_ids/export')
+def api_multicast_ids_export():
+    """后台导出整套地址 m3u/txt（套当前已选节点，文件下载）。"""
+    group = re.sub(r'\s+', '', request.args.get('group', ''))
+    if not _is_hotel_group(group):
+        group = group_key(group)
+    fmt = (request.args.get('format') or 'txt').lower()
+    if fmt not in ('m3u', 'txt'):
+        return jsonify(ok=False, error='format 只支持 m3u/txt'), 400
+    lines = group_full_lines(group, request.host)
+    if not lines:
+        return jsonify(ok=False,
+                       error=f'分组「{group}」暂无频道列表（组播请先刷新自动获取，酒店需先采集入库）'), 404
+    if fmt == 'm3u':
+        body = '#EXTM3U\n' + '\n'.join(
+            f'#EXTINF:-1,{name}\n{url}' for name, url in lines) + '\n'
+        mime = 'audio/x-mpegurl; charset=utf-8'
+    else:
+        body = '\n'.join(f'{name},{url}' for name, url in lines) + '\n'
+        mime = 'text/plain; charset=utf-8'
+    from urllib.parse import quote
+    resp = Response(body, content_type=mime)
+    resp.headers['Content-Disposition'] = (
+        f"attachment; filename*=UTF-8''{quote(group + '.' + fmt)}")
+    return resp
+
 
 TOOLS_HTML = r'''
 <div style="padding:20px 24px;max-width:1200px;margin:0 auto;font-family:-apple-system,'Microsoft YaHei',sans-serif">
@@ -3355,7 +3614,7 @@ TOOLS_HTML = r'''
 <!-- Tab 按钮栏 -->
 <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
   <button id="tabBtnIptv" class="tb-tab active" onclick="switchTab('iptv')">📺 频道查询</button>
-  <button id="tabBtnM3u" class="tb-tab" onclick="switchTab('m3u')">📁 组播ID管理</button>
+  <button id="tabBtnM3u" class="tb-tab" onclick="switchTab('m3u')">📁 组播ID / 整套列表</button>
 </div>
 
 
@@ -3399,41 +3658,31 @@ display:{{ 'block' if hint else 'none' }}">{{ hint }}</p>
 
   <div id="iptvList" style="margin-top:16px"></div>
 </div>
-<!-- 📁 Tab: 组播ID管理 -->
+<!-- 📁 Tab: 组播ID自动获取 + 整套列表查看/导出（含酒店指纹组） -->
 <div id="tabM3u" class="tb-pane" style="display:none">
   <div class="tb-card">
-    <div class="tb-title" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
-      <span>📁 组播ID 文档管理</span>
-      <button class="tb-btn tb-btn-primary tb-btn-sm" onclick="newM3u()">➕ 新建文档</button>
-    </div>
-    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">目录：<code>组播ID/</code> · 每行格式：<code>频道名,http://...</code></p>
+    <div class="tb-title"><span>📁 组播ID自动获取 / 整套列表</span></div>
+    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">组播列表按省份+运营商从公开仓库自动获取并用已选节点逐条实测，只存通的；酒店指纹组频道表来自已采集明细。整套地址走代理分组路径，已选节点自动切换后地址不变。</p>
     <div id="m3uList"></div>
-  </div>
-</div>
-
-<!-- 组播ID 编辑弹窗 -->
-<div id="m3uModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;align-items:center;justify-content:center;padding:16px">
-  <div style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;width:100%;max-width:640px;max-height:90vh;overflow-y:auto">
-    <h3 id="m3uModalTitle" style="font-size:17px;color:var(--text);margin-bottom:16px">新建文档</h3>
-    <label class="fld" style="display:block;font-size:13px;color:var(--dim);margin-bottom:6px">文件名（.txt）</label>
-    <input id="m3uName" style="width:100%;padding:10px 14px;background:#fff;color:var(--text);border:1px solid var(--border);border-radius:10px;font-size:14px;margin-bottom:14px;outline:none" placeholder="例如：北京联通.txt">
-    <label class="fld" style="display:block;font-size:13px;color:var(--dim);margin-bottom:6px">内容</label>
-    <textarea id="m3uContent" class="tb-input" style="min-height:300px"></textarea>
-    <div style="display:flex;gap:10px;margin-top:16px;justify-content:flex-end">
-      <button class="tb-btn tb-btn-outline" onclick="closeM3u()">取消</button>
-      <button class="tb-btn tb-btn-primary" onclick="saveM3u()">💾 保存</button>
+    <div id="idsView" style="display:none;margin-top:16px">
+      <div class="tb-title" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span id="idsViewTitle">整套列表</span>
+        <span>
+          <button class="tb-btn tb-btn-outline tb-btn-sm" onclick="copyIdsView()">📋 复制全部</button>
+          <button class="tb-btn tb-btn-outline tb-btn-sm" id="idsExportM3u">🎵 导出 M3U</button>
+          <button class="tb-btn tb-btn-outline tb-btn-sm" id="idsExportTxt">📄 导出 TXT</button>
+        </span>
+      </div>
+      <pre id="idsViewBody" style="font-family:Consolas,monospace;font-size:12px;line-height:1.8;white-space:pre-wrap;word-break:break-all;color:var(--text);max-height:480px;overflow-y:auto"></pre>
     </div>
   </div>
 </div>
-
-
-
-
 
 <!-- ═══════════════════════════════════════════════════════════════════════════════ -->
 <script>
 const AUTO_TAB = "{{ autotab }}";
 const AUTO_SERVER = "{{ autoserver }}";
+const IDS_GROUP = {{ ids_group|tojson|safe }};
 
 // ─── Tab 切换 ───
 function switchTab(name) {
@@ -3586,75 +3835,67 @@ mime = 'text/plain'; name = 'channels.txt';
   toast('已导出 ' + name, 'ok');
 }
 
-// ─── 组播ID 管理 ───
+// ─── 组播ID自动获取状态 / 整套查看导出 ───
+var idsViewGroup = '';
+var idsViewLines = [];
+var m3uPollTimer = null;
 function loadM3uFiles() {
   var box = document.getElementById('m3uList');
   if(!box) return;
-  box.innerHTML = '<div class="empty-state"><div class="icon-lg">⏳</div><p>加载中...</p></div>';
   fetch('/ipscan/api/multicast_ids').then(function(r){return r.json();}).then(function(d){
     if(!d.ok){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(d.error||'加载失败')+'</p></div>'; return; }
-    if(!d.files.length){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">📂</div><p>暂无文档，点击右上角「新建文档」</p></div>'; return; }
-    var html = '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>文件名</th><th>行数</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>';
-    d.files.forEach(function(f){
-      var safe = escAttr(f.name);
-      var sz = f.size > 1024 ? (f.size/1024).toFixed(1)+' KB' : (f.size+' B');
-      var mt = new Date(f.mtime*1000).toLocaleString();
-      html += '<tr><td style="font-weight:600">'+esc(f.name)+'</td><td>'+f.lines+'</td><td>'+sz+'</td><td style="color:var(--dim)">'+esc(mt)+'</td><td>';
-      html += '<button class="btn-copy" data-name="'+safe+'" onclick="editM3u(this.dataset.name)">✏️ 编辑</button> ';
-      html += '<button class="btn-copy del" data-name="'+safe+'" onclick="deleteM3u(this.dataset.name)">🗑️ 删除</button>';
+    if(!d.items.length){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">📂</div><p>暂无分组（先有 UDP/酒店节点后自动出现）</p></div>'; return; }
+    var html = '<div style="overflow-x:auto"><table class="tb-table"><thead><tr><th>分组</th><th>频道数</th><th>来源</th><th>更新时间</th><th>已选节点</th><th>操作</th></tr></thead><tbody>';
+    var anyRefreshing = false;
+    d.items.forEach(function(it){
+      var safe = escAttr(it.group);
+      if(it.refreshing) anyRefreshing = true;
+      html += '<tr><td style="font-weight:600">'+esc(it.group)+(it.kind==='hotel'&&it.hotels?' <span style="color:var(--dim);font-weight:400">('+it.hotels+'家)</span>':'')+'</td>';
+      html += '<td>'+(it.exists?it.channels:'—')+'</td>';
+      html += '<td style="color:var(--dim)">'+esc(it.source||(it.has_source?'待自动获取':'无公开源'))+(it.error?'<div style="color:#e74c3c;font-size:11px">'+esc(it.error)+'</div>':'')+'</td>';
+      html += '<td style="color:var(--dim)">'+esc(it.updated_at||'—')+'</td>';
+      html += '<td style="font-family:monospace;font-size:11px">'+esc(it.selected||'—')+'</td><td style="white-space:nowrap">';
+      if(it.kind==='multicast'){
+        html += '<button class="btn-copy" data-group="'+safe+'" '+(it.refreshing?'disabled':'')+' onclick="refreshIds(this.dataset.group)">'+(it.refreshing?'⏳ 刷新中':'🔄 立即刷新')+'</button> ';
+      }
+      html += '<button class="btn-copy" data-group="'+safe+'" onclick="viewIds(this.dataset.group)">👁 查看</button> ';
+      html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'m3u\')">M3U</button> ';
+      html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'txt\')">TXT</button>';
       html += '</td></tr>';
     });
     html += '</tbody></table></div>';
     box.innerHTML = html;
+    if(m3uPollTimer){ clearTimeout(m3uPollTimer); m3uPollTimer = null; }
+    if(anyRefreshing) m3uPollTimer = setTimeout(loadM3uFiles, 4000);
   }).catch(function(e){ box.innerHTML = '<div class="empty-state"><div class="icon-lg">⚠️</div><p>'+esc(e.message)+'</p></div>'; });
 }
-
-function newM3u() {
-  document.getElementById('m3uModalTitle').textContent = '新建文档';
-  document.getElementById('m3uName').value = '';
-  document.getElementById('m3uName').disabled = false;
-  document.getElementById('m3uContent').value = '';
-  document.getElementById('m3uModal').style.display = 'flex';
-  document.getElementById('m3uName').focus();
+function refreshIds(group) {
+  fetch('/ipscan/api/multicast_ids/refresh', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({group: group})})
+    .then(function(r){return r.json();}).then(function(d){
+      toast(d.msg || d.error || '已开始刷新', d.ok ? 'ok' : 'error');
+      loadM3uFiles();
+    }).catch(function(e){ toast(e.message,'error'); });
 }
-
-function editM3u(name) {
-  fetch('/ipscan/api/multicast_id?name=' + encodeURIComponent(name)).then(function(r){return r.json();}).then(function(d){
+function viewIds(group) {
+  fetch('/ipscan/api/multicast_ids/view?group=' + encodeURIComponent(group)).then(function(r){return r.json();}).then(function(d){
     if(!d.ok){ toast(d.error||'加载失败','error'); return; }
-    document.getElementById('m3uModalTitle').textContent = '编辑：' + name;
-    document.getElementById('m3uName').value = name;
-    document.getElementById('m3uName').disabled = true;
-    document.getElementById('m3uContent').value = d.content || '';
-    document.getElementById('m3uModal').style.display = 'flex';
+    idsViewGroup = d.group; idsViewLines = d.lines || [];
+    document.getElementById('idsView').style.display = 'block';
+    document.getElementById('idsViewTitle').textContent = '整套列表 · ' + d.group + '（' + idsViewLines.length + ' 条' + (d.selected ? ' · 已选 ' + d.selected : '') + '）';
+    document.getElementById('idsViewBody').textContent = idsViewLines.length
+      ? idsViewLines.map(function(l){ return l.name + ',' + l.url; }).join('\n')
+      : '暂无频道（组播请先立即刷新自动获取，酒店需先采集入库）';
+    document.getElementById('idsExportM3u').onclick = function(){ exportIds(idsViewGroup, 'm3u'); };
+    document.getElementById('idsExportTxt').onclick = function(){ exportIds(idsViewGroup, 'txt'); };
+    document.getElementById('idsView').scrollIntoView({behavior:'smooth'});
   }).catch(function(e){ toast(e.message,'error'); });
 }
-
-function closeM3u() { document.getElementById('m3uModal').style.display = 'none'; }
-
-function saveM3u() {
-  var name = document.getElementById('m3uName').value.trim();
-  var content = document.getElementById('m3uContent').value;
-  if(!name){ toast('请输入文件名','error'); return; }
-  if(!name.toLowerCase().endsWith('.txt')) name += '.txt';
-  fetch('/ipscan/api/multicast_id', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({name: name, content: content})
-  }).then(function(r){return r.json();}).then(function(d){
-    if(!d.ok){ toast(d.error||'保存失败','error'); return; }
-    toast(d.msg||'已保存','ok');
-    closeM3u();
-    loadM3uFiles();
-  }).catch(function(e){ toast(e.message,'error'); });
+function copyIdsView() {
+  if(!idsViewLines.length){ toast('暂无频道','error'); return; }
+  cp(idsViewLines.map(function(l){ return l.name + ',' + l.url; }).join('\n'));
 }
-
-function deleteM3u(name) {
-  if(!confirm('确定删除「' + name + '」？此操作不可恢复。')) return;
-  fetch('/ipscan/api/multicast_id?name=' + encodeURIComponent(name), {method: 'DELETE'}).then(function(r){return r.json();}).then(function(d){
-    if(!d.ok){ toast(d.error||'删除失败','error'); return; }
-    toast(d.msg||'已删除','ok');
-    loadM3uFiles();
-  }).catch(function(e){ toast(e.message,'error'); });
+function exportIds(group, fmt) {
+  window.location.href = '/ipscan/api/multicast_ids/export?group=' + encodeURIComponent(group) + '&format=' + fmt;
 }
 
 function iptvCopyAll() {
@@ -3670,6 +3911,8 @@ function iptvCopyAll() {
    自动初始化
    ═══════════════════════════════════════════════════════ */
 (function(){
+  if(AUTO_TAB) switchTab(AUTO_TAB);
+  if(IDS_GROUP) viewIds(IDS_GROUP);
   if(AUTO_SERVER) {
 var si = document.getElementById('iptvServer');
 if(si) { si.value = AUTO_SERVER; iptvQuery(); }

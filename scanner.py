@@ -430,7 +430,8 @@ async def main_loop(config_file: str = DEFAULT_CONFIG_FILE,
                     progress_step: int = DEFAULT_PROGRESS_STEP,
                     max_fail_count: int = MAX_FAIL_COUNT,
                     auto_disable: bool = True,
-                    settings_provider=None):
+                    settings_provider=None,
+                    on_round_done=None):
     """
     主循环：定时扫描（可被独立进程或后台线程调用）。
     """
@@ -464,6 +465,11 @@ async def main_loop(config_file: str = DEFAULT_CONFIG_FILE,
             auto_disable=auto_disable,
         )
 
+        if on_round_done:
+            try:
+                on_round_done()
+            except Exception as e:
+                logger.warning(f"扫描完成回调失败: {e}")
         logger.info("=" * 60)
         logger.info(f"第 {round_num} 轮扫描完成，休眠 {scan_interval // 60} 分钟")
         logger.info("=" * 60)
