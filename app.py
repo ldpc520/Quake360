@@ -32,6 +32,8 @@ from tasks import (
 from quake_scraper import get_user_info, _extract_quota_info, _clean_channel_name
 import scheduler_setup
 import ipscan_panel
+import update_check
+import backup as backup_mod
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
@@ -59,7 +61,13 @@ except OSError:
 
 @app.context_processor
 def _inject_version():
-    return {"app_version": APP_VERSION}
+    info = {'has_update': False}
+    if session.get('logged_in'):
+        try:
+            info = update_check.get_update_info()
+        except Exception:
+            pass
+    return {"app_version": APP_VERSION, "update_info": info}
 
 
 def _load_secret_key():
@@ -356,6 +364,12 @@ def _config_context(cp=None):
         'measure_seconds': cp.get('general', 'measure_seconds', fallback='30'),
         'slow_kbps': cp.get('general', 'slow_kbps', fallback='800'),
         'stall_seconds': cp.get('general', 'stall_seconds', fallback='3'),
+        'auto_failover': cp.get('general', 'auto_failover', fallback='true').strip().lower()
+                      in ('1', 'true', 'yes', 'on', '是'),
+        'failover_interval_min': cp.get('general', 'failover_interval_min', fallback='5'),
+        'task_auto_disable': cp.get('general', 'task_auto_disable', fallback='true').strip().lower()
+                      in ('1', 'true', 'yes', 'on', '是'),
+        'task_fail_threshold': cp.get('general', 'task_fail_threshold', fallback='3'),
         **quake,
     }
     region_rows = [
@@ -399,6 +413,10 @@ def config():
             'stall_seconds': request.form.get('stall_seconds', ''),
             'auto_scrape': request.form.get('auto_scrape', ''),
             'auto_pipeline': request.form.get('auto_pipeline', ''),
+            'auto_failover': request.form.get('auto_failover', ''),
+            'failover_interval_min': request.form.get('failover_interval_min', ''),
+            'task_auto_disable': request.form.get('task_auto_disable', ''),
+            'task_fail_threshold': request.form.get('task_fail_threshold', ''),
             'api_key': request.form.get('api_key', ''),
             'geo_field': request.form.get('geo_field', ''),
             'page_size': request.form.get('page_size', ''),
@@ -443,9 +461,39 @@ def config():
     settings, region_rows, source_rows = _config_context()
     return render_template(
         'config.html', settings=settings, region_rows=region_rows, source_rows=source_rows,
-        error=None, saved=request.args.get('saved') == '1',
+        error=request.args.get('backup_error'),
+        saved=request.args.get('saved') == '1' or bool(request.args.get('backup_ok')),
+        backup_ok=request.args.get('backup_ok'),
         must_change=is_default_password(),
     )
+
+
+
+@app.route('/backup/export')
+def backup_export():
+    """导出配置备份 zip（含 api_key 与密码哈希，需登录，妥善保管）。"""
+    from datetime import datetime as _dt
+    data = backup_mod.build_backup_zip()
+    filename = f"quake360-backup-{_dt.now().strftime('%Y%m%d-%H%M%S')}.zip"
+    return Response(data, mimetype='application/zip', headers={
+        'Content-Disposition': f'attachment; filename="{filename}"'})
+
+
+@app.route('/backup/import', methods=['POST'])
+def backup_import():
+    """导入恢复配置备份；恢复前自动备份当前，完成后重新排程。"""
+    f = request.files.get('backup_file')
+    if not f or not f.filename:
+        return redirect(url_for('config', backup_error='请选择备份 zip 文件'))
+    try:
+        count, auto_path = backup_mod.restore_backup_zip(f.read())
+    except ValueError as e:
+        return redirect(url_for('config', backup_error=str(e)))
+    try:
+        scheduler_setup.setup_scheduler()
+    except Exception:
+        pass
+    return redirect(url_for('config', backup_ok=f'已恢复 {count} 个文件，恢复前自动备份在 {auto_path}'))
 
 
 @app.route('/history')
@@ -767,10 +815,31 @@ def export(fmt):
     )
 
 
-if __name__ == '__main__':
+_init_lock = threading.Lock()
+_initialized = False
+
+
+def init_app():
+    """初始化数据库/令牌/调度器/扫描线程，只执行一次。
+
+    gunicorn 以 workers=1 导入 app 时在此初始化（见 entrypoint.sh）；
+    本地 python app.py 同样走这里。QUAKE360_NO_INIT=1 可跳过（测试/工具导入）。
+    """
+    global _initialized
+    with _init_lock:
+        if _initialized:
+            return
+        _initialized = True
     init_db()
     token_auth.refresh_on_startup()
     scheduler_setup.setup_scheduler()
     ipscan_panel.init_ipscan()
     ipscan_panel.start_scanner()
+
+
+if os.environ.get('QUAKE360_NO_INIT') != '1':
+    init_app()
+
+
+if __name__ == '__main__':
     app.run(host=get_bind_host(), port=6605, debug=False)

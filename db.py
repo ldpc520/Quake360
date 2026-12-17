@@ -82,6 +82,48 @@ def init_db():
         conn.commit()
 
 
+def health_score(row):
+    """节点健康分 0-100，简单可解释：
+
+    基础 100 分；
+    延迟：≤100ms 不扣，≤300 扣10，≤800 扣25，>800 扣40，未知扣15；
+    直播状态：valid 不扣，未检测扣10，slow 扣30，broken 扣60；
+    连续失效：每次扣10，最多扣40。
+    """
+    score = 100
+    speed = row.get('speed_ms') if isinstance(row, dict) else None
+    if not speed:
+        score -= 15
+    elif speed <= 100:
+        pass
+    elif speed <= 300:
+        score -= 10
+    elif speed <= 800:
+        score -= 25
+    else:
+        score -= 40
+    live = row.get('live_status') if isinstance(row, dict) else None
+    score -= {'valid': 0, 'slow': 30, 'broken': 60}.get(live, 10)
+    fails = 0
+    try:
+        fails = int(row.get('consecutive_fails') or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    score -= min(40, max(0, fails) * 10)
+    return max(0, min(100, score))
+
+
+# 与 health_score 一致的 SQL 表达式（供列表按健康分排序）
+_HEALTH_SQL = """MAX(0, MIN(100, 100
+    - CASE WHEN speed_ms IS NULL OR speed_ms = 0 THEN 15
+           WHEN speed_ms <= 100 THEN 0
+           WHEN speed_ms <= 300 THEN 10
+           WHEN speed_ms <= 800 THEN 25 ELSE 40 END
+    - CASE live_status WHEN 'valid' THEN 0 WHEN 'slow' THEN 30
+           WHEN 'broken' THEN 60 ELSE 10 END
+    - MIN(40, MAX(0, COALESCE(consecutive_fails, 0)) * 10)))"""
+
+
 def _migrate_ips_unique(c):
     """若 ips 的唯一索引未包含 channel 列，则重建表以加入 channel，避免酒店频道同 ip:port 冲突。"""
     idxs = c.execute("PRAGMA index_list(ips)").fetchall()
@@ -288,6 +330,7 @@ def get_valid_ips(page, per_page, region='', type='', sort_col='speed_ms', sort_
         'type': "COALESCE(source_name, type)",
         'speed_ms': 'speed_ms',
         'live_status': "COALESCE(live_status, '')",
+        'health': _HEALTH_SQL,
     }
     col_sql = allowed_cols.get(sort_col, 'speed_ms')
     order = 'ASC' if str(sort_order).lower() == 'asc' else 'DESC'
@@ -330,6 +373,8 @@ def get_valid_ips(page, per_page, region='', type='', sort_col='speed_ms', sort_
                      ORDER BY {order_sql} LIMIT ? OFFSET ?""",
                   params + [per_page, (page - 1) * per_page])
         rows = [dict(r) for r in c.fetchall()]
+        for r in rows:
+            r['health'] = health_score(r)
         return rows, total
 
 
@@ -388,4 +433,6 @@ def get_history(page, per_page):
         c.execute('''SELECT * FROM daily_log ORDER BY id DESC LIMIT ? OFFSET ?''',
                   (per_page, (page - 1) * per_page))
         rows = [dict(r) for r in c.fetchall()]
+        for r in rows:
+            r['health'] = health_score(r)
         return rows, total

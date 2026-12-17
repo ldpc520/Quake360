@@ -344,7 +344,8 @@ async def scan_round(config_file: str = DEFAULT_CONFIG_FILE,
                      max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                      timeout: int = DEFAULT_TIMEOUT,
                      progress_step: int = DEFAULT_PROGRESS_STEP,
-                     max_fail_count: int = MAX_FAIL_COUNT):
+                     max_fail_count: int = MAX_FAIL_COUNT,
+                     auto_disable: bool = True):
     """
     执行一轮扫描（供外部调度使用）。
     返回本轮发现的有效 IP 数量。
@@ -400,7 +401,7 @@ async def scan_round(config_file: str = DEFAULT_CONFIG_FILE,
                 save_fail_counts(fc, fail_count_file)
                 logger.warning(f"任务 {task_id} 扫描失败，连续失败次数: {fail_cnt}/{max_fail_count}")
 
-                if fail_cnt >= max_fail_count:
+                if auto_disable and fail_cnt >= max_fail_count:
                     if os.path.exists(ip_file):
                         with open(ip_file, 'r', encoding='utf-8') as f:
                             old_ip_port = f.read().strip()
@@ -409,7 +410,10 @@ async def scan_round(config_file: str = DEFAULT_CONFIG_FILE,
                         os.remove(ip_file)
                         logger.info(f"已删除文件: {ip_file}")
                     disable_task_in_config(task_id, config_file)
+                    logger.warning(f"任务 {task_id} 连续 {fail_cnt} 次扫描无有效节点，已自动禁用（保留任务，可在扫描任务页重新启用）")
                     reset_fail_count(fc, task_id, fail_count_file)
+                elif fail_cnt >= max_fail_count:
+                    logger.warning(f"任务 {task_id} 连续失败 {fail_cnt} 次已达阈值，但自动禁用已关闭，保留启用")
         except Exception as e:
             logger.error(f"任务 {task_id} 执行失败: {e}")
 
@@ -424,7 +428,9 @@ async def main_loop(config_file: str = DEFAULT_CONFIG_FILE,
                     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
                     timeout: int = DEFAULT_TIMEOUT,
                     progress_step: int = DEFAULT_PROGRESS_STEP,
-                    max_fail_count: int = MAX_FAIL_COUNT):
+                    max_fail_count: int = MAX_FAIL_COUNT,
+                    auto_disable: bool = True,
+                    settings_provider=None):
     """
     主循环：定时扫描（可被独立进程或后台线程调用）。
     """
@@ -437,6 +443,14 @@ async def main_loop(config_file: str = DEFAULT_CONFIG_FILE,
         logger.info(f"第 {round_num} 轮扫描开始 | 时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
 
+        # 每轮重读设置（配置页改开关/阈值无需重启容器）
+        if settings_provider:
+            try:
+                _s = settings_provider() or {}
+                auto_disable = _s.get('auto_disable', auto_disable)
+                max_fail_count = _s.get('max_fail_count', max_fail_count)
+            except Exception as e:
+                logger.warning('读取任务自动清理设置失败，沿用上次: %s', e)
         await scan_round(
             config_file=config_file,
             output_dir=output_dir,
@@ -447,6 +461,7 @@ async def main_loop(config_file: str = DEFAULT_CONFIG_FILE,
             timeout=timeout,
             progress_step=progress_step,
             max_fail_count=max_fail_count,
+            auto_disable=auto_disable,
         )
 
         logger.info("=" * 60)

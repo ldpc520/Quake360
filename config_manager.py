@@ -124,6 +124,18 @@ slow_kbps = 800
 ; 之后再无数据判断流（首包等待不计入）
 stall_seconds = 3
 
+; 节点自动切换：后台定时检测各分组已选节点，挂了/卡顿自动切到同组最快可用备用
+auto_failover = true
+
+; 自动切换检测间隔（分钟）
+failover_interval_min = 5
+
+; 扫描任务自动清理：连续多次扫描无有效节点自动禁用任务（保留可恢复）
+task_auto_disable = true
+
+; 自动禁用阈值：连续扫描失败次数达到此值禁用
+task_fail_threshold = 3
+
 [quake]
 ; ===== Quake 360 网络空间测绘（官方 API，免费账户每月约 6000 次额度，每页最多 50 条）=====
 ; 在 https://quake.360.net 登录 → 右上角头像 → 个人中心 / API KEY 里生成，把值填到下面。
@@ -243,6 +255,23 @@ def get_token_url(cp=None):
         cp = load_config()
     default = 'https://nav.sdyun.eu.org/token/ip_token.txt'
     return cp.get('general', 'token_url', fallback=default).strip() or default
+
+
+def get_general_bool(cp, key, fallback=True):
+    raw = cp.get('general', key, fallback='true' if fallback else 'false')
+    return str(raw).strip().lower() in ('1', 'true', 'yes', 'on', '是')
+
+
+def get_general_int(cp, key, fallback, lo=None, hi=None):
+    try:
+        v = int(cp.get('general', key, fallback=str(fallback)))
+    except (TypeError, ValueError):
+        v = fallback
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
 
 
 def get_quake_config(cp=None):
@@ -500,6 +529,14 @@ def save_structured_config(settings, region_rows):
     )
     auto_scrape = bool(settings.get('auto_scrape'))
     auto_pipeline = bool(settings.get('auto_pipeline'))
+    auto_failover = bool(settings.get('auto_failover')) if 'auto_failover' in settings else get_general_bool(load_config(), 'auto_failover', True)
+    failover_interval_min = _parse_int_setting(
+        settings, 'failover_interval_min', '自动切换检测间隔', 1, 1440,
+    ) if str(settings.get('failover_interval_min', '')).strip() else 5
+    task_auto_disable = bool(settings.get('task_auto_disable')) if 'task_auto_disable' in settings else get_general_bool(load_config(), 'task_auto_disable', True)
+    task_fail_threshold = _parse_int_setting(
+        settings, 'task_fail_threshold', '任务自动禁用阈值', 1, 30,
+    ) if str(settings.get('task_fail_threshold', '')).strip() else 3
     validate_timeout = _parse_int_setting(
         settings, 'validate_timeout', '拉流验证超时', 1, 120,
     )
@@ -606,6 +643,10 @@ def save_structured_config(settings, region_rows):
         'measure_seconds': str(measure_seconds),
         'slow_kbps': str(slow_kbps),
         'stall_seconds': str(stall_seconds),
+        'auto_failover': 'true' if auto_failover else 'false',
+        'failover_interval_min': str(failover_interval_min),
+        'task_auto_disable': 'true' if task_auto_disable else 'false',
+        'task_fail_threshold': str(task_fail_threshold),
     })
     cp['quake'].update({
         'api_key': api_key,

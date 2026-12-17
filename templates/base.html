@@ -9,6 +9,14 @@
 </head>
 <body>
   {% block nav %}{% endblock %}
+  {% if update_info and update_info.has_update %}
+  <details style="background:#fff8e6;border-bottom:1px solid #f0d48a;padding:8px 18px;font-size:13px;color:#7a5b00">
+    <summary style="cursor:pointer">发现新版本 v{{ update_info.latest }}（当前 v{{ app_version }}），点开看升级方法</summary>
+    <div style="padding:8px 0 4px">拉新镜像重建容器即可（数据在 data 卷不丢）：<br>
+    <code>docker pull ken01982/quake360:latest</code> 后重建容器；更新内容见
+    <a href="https://github.com/ldpc520/Quake360" target="_blank" rel="noopener">GitHub 仓库 README 更新日志</a>。</div>
+  </details>
+  {% endif %}
   <main class="container">
     {% block content %}{% endblock %}
   </main>

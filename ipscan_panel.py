@@ -386,6 +386,162 @@ def get_all_selected_info(t):
 
 
 # ═══════════════════════════════════════════════════════
+#  节点自动切换（已选节点挂了/卡顿自动切同组最快备用）
+# ═══════════════════════════════════════════════════════
+SWITCH_LOG_FILE = os.path.join(DATA_DIR, 'switch_log.jsonl')
+_failover_lock = threading.Lock()
+
+
+def _node_play_url(t, node):
+    if t == 'udp':
+        return f"http://{node['ip_port']}/udp/{node.get('multicast', '')}"
+    return f"http://{node['ip_port']}/{(node.get('path') or '').lstrip('/')}"
+
+
+def _write_selected(t, group, ip_port, node_id):
+    gsafe = _safe_filename(group)
+    with open(os.path.join(DATA_DIR, f'{t}_{gsafe}.txt'), 'w', encoding='utf-8') as f:
+        f.write(ip_port)
+    with open(os.path.join(DATA_DIR, f'{t}_{gsafe}_info.json'), 'w', encoding='utf-8') as f:
+        json.dump({'ip_port': ip_port, 'id': node_id, 'group': group,
+                   'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                   'auto_failover': True}, f, ensure_ascii=False)
+
+
+def _record_switch(entry):
+    try:
+        with open(SWITCH_LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+def recent_switches(limit=5):
+    """最近自动切换记录（新到旧），面板展示用。"""
+    try:
+        lines = open(SWITCH_LOG_FILE, encoding='utf-8').read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines[-50:]):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _db_health_map():
+    """ip:port -> 健康分（地址列表历史），自动切换选备用时综合参考。"""
+    try:
+        from db import get_all_ips, health_score
+        m = {}
+        for r in get_all_ips():
+            key = f"{r['ip']}:{r['port']}"
+            m[key] = max(m.get(key, 0), health_score(r))
+        return m
+    except Exception:
+        return {}
+
+
+def check_selected_nodes(measure_fn=None):
+    """检测各分组已选节点，挂了/卡顿切到同组最快可用备用。
+
+    measure_fn(urls) -> [{'status','speed_ms',...}]，默认用 validator
+    持续拉流判定（含复测）；测试可注入假测速。返回切换记录列表。
+    轻量：并发 5；扫描/流水线忙时跳过本轮，避免抢带宽误判。
+    """
+    if not _failover_lock.acquire(blocking=False):
+        return []
+    try:
+        if _scanning_now:
+            logger.info('[failover] 扫描进行中，跳过本轮自动切换检测')
+            return []
+        try:
+            import tasks as _tasks
+            if _tasks._task_lock.locked():
+                logger.info('[failover] 采集/验证任务进行中，跳过本轮自动切换检测')
+                return []
+        except Exception:
+            pass
+        if measure_fn is None:
+            from config_manager import load_config, get_general_int
+            from validator import run_measure
+            cp = load_config()
+            timeout = get_general_int(cp, 'validate_timeout', 8, 1, 120)
+            window = min(get_general_int(cp, 'measure_seconds', 30, 1, 600), 10)
+            slow = get_general_int(cp, 'slow_kbps', 800, 100, 20000)
+            stall = get_general_int(cp, 'stall_seconds', 3, 1, 30)
+            def measure_fn(urls):
+                return run_measure(urls, timeout=timeout, window=window,
+                                   slow_kbps=slow, concurrency=5,
+                                   stall_seconds=stall)
+        udp_nodes, hls_nodes = collect_nodes()
+        health = _db_health_map()
+        switches = []
+        for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
+            selected = get_all_selected(t)
+            infos = get_all_selected_info(t)
+            for group, ip_port in selected.items():
+                group_nodes = [n for n in nodes
+                               if re.sub(r'\s+', '', n['name']) == re.sub(r'\s+', '', group)]
+                cur = next((n for n in group_nodes if n['ip_port'] == ip_port), None)
+                if cur is None:
+                    info = infos.get(group) or {}
+                    node_id = info.get('id', '')
+                    cur = {'name': group, 'ip_port': ip_port,
+                           'multicast': node_id if t == 'udp' else '',
+                           'path': node_id if t == 'hls' else ''}
+                try:
+                    res = measure_fn([_node_play_url(t, cur)])[0]
+                except Exception as e:
+                    logger.warning('[failover] %s %s 检测异常: %s', t, group, e)
+                    continue
+                if res.get('status') == 'valid':
+                    continue
+                backups = [n for n in group_nodes if n['ip_port'] != ip_port]
+                if not backups:
+                    logger.warning('[failover] %s分组「%s」已选节点 %s %s，无可用备用，保持原选中',
+                                   t, group, ip_port, res.get('status'))
+                    continue
+                try:
+                    results = measure_fn([_node_play_url(t, n) for n in backups])
+                except Exception as e:
+                    logger.warning('[failover] %s %s 备用检测异常: %s', t, group, e)
+                    continue
+                candidates = [(n, r) for n, r in zip(backups, results)
+                              if r.get('status') == 'valid']
+                if not candidates:
+                    logger.warning('[failover] %s分组「%s」已选节点 %s %s，备用均不可用，保持原选中',
+                                   t, group, ip_port, res.get('status'))
+                    continue
+                # 综合健康分（历史）+ 本次延迟选最优
+                candidates.sort(key=lambda nr: (
+                    -health.get(nr[0]['ip_port'], 50),
+                    nr[1].get('speed_ms') or 999999))
+                best, best_res = candidates[0]
+                node_id = best.get('multicast') if t == 'udp' else best.get('path', '')
+                _write_selected(t, group, best['ip_port'], node_id)
+                entry = {
+                    'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'type': t, 'group': group,
+                    'from': ip_port, 'to': best['ip_port'],
+                    'reason': res.get('status'),
+                    'speed_ms': best_res.get('speed_ms'),
+                }
+                _record_switch(entry)
+                switches.append(entry)
+                logger.warning('[failover] %s分组「%s」已选节点 %s %s，自动切换到 %s（%sms）',
+                               t, group, ip_port, res.get('status'),
+                               best['ip_port'], best_res.get('speed_ms'))
+        return switches
+    finally:
+        _failover_lock.release()
+
+
+# ═══════════════════════════════════════════════════════
 #  统一导航外壳
 # ═══════════════════════════════════════════════════════
 NAV_CSS = r'''
@@ -451,11 +607,27 @@ def nav_bar(active):
     sub = ''.join(
         f'<a class="nav-link{" active" if url == active else ""}" href="{url}">{name}</a>'
         for url, name in sub_items)
+    banner = ''
+    try:
+        import update_check
+        info = update_check.get_update_info()
+        if info.get('has_update'):
+            banner = ('<details style="background:#fff8e6;border-bottom:1px solid #f0d48a;'
+                      'padding:8px 18px;font-size:13px;color:#7a5b00">'
+                      f'<summary style="cursor:pointer">发现新版本 v{_html_escape(info["latest"])}'
+                      f'（当前 v{_html_escape(info["current"])}），点开看升级方法</summary>'
+                      '<div style="padding:8px 0 4px">拉新镜像重建容器即可（数据在 data 卷不丢）：<br>'
+                      '<code>docker pull ken01982/quake360:latest</code> 后重建容器；更新内容见 '
+                      '<a href="https://github.com/ldpc520/Quake360" target="_blank" rel="noopener">'
+                      'GitHub 仓库 README 更新日志</a>。</div></details>')
+    except Exception:
+        banner = ''
     return (NAV_CSS
             + '<nav class="topnav"><span class="brand">Quake360</span>' + links
             + '<span class="spacer"></span>'
             + '<form method="post" action="/logout" class="nav-form">'
             + '<button class="nav-logout" type="submit">退出</button></form></nav>'
+            + banner
             + '<nav class="subnav">' + sub + '</nav>')
 
 
@@ -511,6 +683,18 @@ def panel():
         sel_udp=sel_udp, sel_hls=sel_hls,
         sel_info_udp=sel_info_udp, sel_info_hls=sel_info_hls,
         logged_in=_is_logged_in(), host=request.host)
+    switches = recent_switches(5)
+    if switches:
+        items = ''.join(
+            '<div style="font-size:12px;color:#666;padding:3px 0">'
+            + _html_escape(f"{e.get('time','')} 「{e.get('group','')}」"
+                           f"{e.get('from','')} → {e.get('to','')}"
+                           f"（原节点{e.get('reason','')}）")
+            + '</div>' for e in switches)
+        body += ('<div style="max-width:900px;margin:0 auto 20px;padding:12px 16px;'
+                 'background:#fff;border:1px solid #e3e8e3;border-radius:10px">'
+                 '<div style="font-size:13px;font-weight:600;color:#20a53a;margin-bottom:6px">'
+                 '最近自动切换</div>' + items + '</div>')
     return render_template_string(LAYOUT, title='节点面板', nav=nav_bar('/ipscan/panel'),
                                   body=body, host=request.host)
 
@@ -2070,6 +2254,19 @@ _scan_trigger = threading.Event()   # 手动触发扫描的事件标志
 _scan_lock = threading.Lock()       # 防止并发触发多次扫描
 _scanning_now = False               # 当前是否正在扫描
 
+def _task_cleanup_settings():
+    """从主配置读扫描任务自动清理开关/阈值（配置页可改）。"""
+    try:
+        from config_manager import load_config, get_general_bool, get_general_int
+        cp = load_config()
+        return {
+            'auto_disable': get_general_bool(cp, 'task_auto_disable', True),
+            'max_fail_count': get_general_int(cp, 'task_fail_threshold', 3, 1, 30),
+        }
+    except Exception:
+        return {'auto_disable': True, 'max_fail_count': 3}
+
+
 def _run_single_scan():
     """在独立线程中执行一轮扫描（供手动触发使用）"""
     global _scanning_now
@@ -2083,12 +2280,15 @@ def _run_single_scan():
         asyncio.set_event_loop(loop)
         from scanner import scan_round
         logger.info("[trigger] 🔧 手动触发扫描开始 | %s", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        _s = _task_cleanup_settings()
         loop.run_until_complete(scan_round(
             config_file=CONFIG_FILE,
             output_dir=DATA_DIR,
             fail_count_file=os.path.join(DATA_DIR, 'fail_count.ini'),
             history_ip_file=os.path.join(DATA_DIR, 'history_ip.txt'),
             scan_interval=SCAN_INTERVAL,
+            max_fail_count=_s['max_fail_count'],
+            auto_disable=_s['auto_disable'],
         ))
         logger.info("[trigger] ✅ 手动触发扫描完成 | %s", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
         loop.close()
@@ -2136,6 +2336,7 @@ def _run_scanner_loop():
         fail_count_file=os.path.join(output_dir, 'fail_count.ini'),
         history_ip_file=os.path.join(output_dir, 'history_ip.txt'),
         scan_interval=SCAN_INTERVAL,
+        settings_provider=_task_cleanup_settings,
     ))
 
 

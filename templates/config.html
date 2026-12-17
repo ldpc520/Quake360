@@ -22,6 +22,7 @@
   </div>
 
   {% if must_change %}<div class="alert">当前仍是初始密码 123456，请先在下方设置至少 8 位的新密码并保存，之后才能访问其它页面。</div>{% endif %}
+  {% if backup_ok %}<div class="alert alert-ok">{{ backup_ok }}</div>{% endif %}
   {% if saved %}<div class="alert alert-ok">配置已保存并重新加载调度任务。</div>{% endif %}
   {% if error %}<div class="alert">{{ error }}</div>{% endif %}
 
@@ -65,6 +66,33 @@
             <b>启用</b>
           </span>
           <small>自动/手动采集后依次自动验证、断流检测、清理卡顿/断流，并把速度最快的前 10 个自动加入扫描任务；关闭则只采集。</small>
+        </label>
+
+        <label class="field checkbox-field">
+          <span>节点自动切换</span>
+          <span class="switch-line">
+            <input type="checkbox" name="auto_failover" value="1" {% if settings.auto_failover %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>后台定时检测各分组已选节点，挂了/卡顿自动切到同组最快可用备用，播放地址不变。</small>
+        </label>
+        <label class="field">
+          <span>自动切换检测间隔（分钟）</span>
+          <input type="number" name="failover_interval_min" value="{{ settings.failover_interval_min }}" min="1" max="1440" required>
+          <small>每隔多少分钟检测一次已选节点健康。</small>
+        </label>
+        <label class="field checkbox-field">
+          <span>扫描任务自动清理</span>
+          <span class="switch-line">
+            <input type="checkbox" name="task_auto_disable" value="1" {% if settings.task_auto_disable %}checked{% endif %}>
+            <b>启用</b>
+          </span>
+          <small>任务连续多次扫描无有效节点自动禁用（保留任务，可在扫描任务页重新启用）。</small>
+        </label>
+        <label class="field">
+          <span>自动禁用阈值（连续失败次数）</span>
+          <input type="number" name="task_fail_threshold" value="{{ settings.task_fail_threshold }}" min="1" max="30" required>
+          <small>默认 3 次；刚导入还没扫过的任务不会被禁用。</small>
         </label>
         <label class="field">
           <span>每日验证小时</span>
@@ -219,6 +247,22 @@
       </div>
     </div>
   </form>
+  <section class="settings-card" style="margin-top:16px">
+    <div class="settings-head">
+      <div>
+        <h3>配置备份 / 恢复</h3>
+        <p>导出主配置、IP扫描任务配置、组播ID 与选中节点；备份含 API Key 与密码哈希，请妥善保管，不要外发。恢复前会自动备份当前配置到 data/backups/。</p>
+      </div>
+    </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:4px 0">
+      <a class="btn" href="{{ url_for('backup_export') }}">导出备份 zip</a>
+      <form method="post" action="{{ url_for('backup_import') }}" enctype="multipart/form-data" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="file" name="backup_file" accept=".zip" required>
+        <button type="submit" class="btn" onclick="return confirm('恢复将覆盖当前配置（恢复前会自动备份），确定？')">导入恢复</button>
+      </form>
+    </div>
+  </section>
 </div>
 {% endblock %}
 {% block scripts %}

@@ -29,7 +29,7 @@ from db import (
     init_db, add_or_update_ip, update_validation, delete_ip,
     get_all_ips, log_daily, update_live_status, delete_live_bad,
     delete_hotel_roots_without_channels, get_hotel_channels, get_ips_export_valid,
-    get_stream_check_ips,
+    get_stream_check_ips, health_score,
 )
 
 logger = logging.getLogger(__name__)
@@ -413,16 +413,16 @@ def _import_top_fastest(limit=10):
     """清理后取有效地址中延迟最快的前 limit 条导入扫描任务。
 
     口径：status=valid 且 live_status 为 valid/未检测（与地址列表一致，
-    酒店只算根记录、用其有效频道地址导入）；speed_ms 升序，
-    空/0 排最后。返回 (新增, 跳过已存在, 失败)。
+    酒店只算根记录、用其有效频道地址导入）；按健康分降序、延迟升序
+    综合排序（不只看一次延迟）。返回 (新增, 跳过已存在, 失败)。
     """
     import ipscan_panel
     rows = [r for r in get_stream_check_ips()
             if r.get('live_status') in (None, '', 'valid')]
-    def _speed_key(r):
+    def _rank_key(r):
         v = r.get('speed_ms')
-        return (1, 0) if not v else (0, v)
-    rows.sort(key=_speed_key)
+        return (-health_score(r), 1 if not v else 0, v or 0)
+    rows.sort(key=_rank_key)
     imported = skipped = failed = 0
     for row in rows[:limit]:
         play_url = row['play_url']

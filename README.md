@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.2.1**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.2.2**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -16,6 +16,11 @@
   - 调用 PotPlayer 播放（`potplayer://` 协议）
   - 一键导出 M3U / TXT
   - 清理断流 / 卡顿地址、在线编辑配置、历史存档与日志查看
+- **节点自动切换**（默认开，配置页可关/改间隔）：后台每 5 分钟检测各分组已选节点，挂了/卡顿自动切到同组最快可用备用（综合健康分+延迟），播放地址不变；面板底部可看最近切换记录。
+- **节点健康分**：地址列表展示 0-100 健康分并可排序。公式：基础 100，延迟 ≤100ms 不扣、≤300 扣10、≤800 扣25、>800 扣40、未知扣15；直播状态 valid 不扣、未检测扣10、卡顿扣30、断流扣60；连续失效每次扣10（最多40）。流水线导入前 10 与自动切换选备用都综合健康分+延迟。
+- **扫描任务自动清理**（默认开）：任务连续 3 次（可配）扫描无有效节点自动禁用（保留可恢复）；刚导入还没扫过的不会被禁用。
+- **新版本检测**：登录后顶栏自动检测 GitHub 最新 VERSION（缓存 6 小时，失败静默），有新版提示拉镜像升级。
+- **配置备份/恢复**：配置页一键导出备份 zip（主配置+IP扫描配置+组播ID+选中节点，不含会话密钥；含 API Key 与密码哈希，妥善保管），导入恢复前自动备份当前配置。
 - **IP扫描（整合 ipscan）**：顶栏「IP扫描」TAB 切换到节点面板——扫描任务管理、节点选择/测速、扫描日志、工具箱（酒店频道查询等）、整套组播ID；播放重定向 `/udp/<分组>/<频道>`、`/hls/<分组>/<路径>` 与 Quake360 共用 6605 端口（原 ipscan 播放地址只需把端口 6603 改为 6605）。登录与 Token 激活共用一套，不用二次登录；扫描器后台线程随容器启动（`ENABLE_SCANNER=0` 可关）。
 
 ## 目录结构
@@ -31,13 +36,15 @@ validator.py        拉流验证与持续码率测量
 quake_scraper.py    Quake 360 API 封装与酒店频道接口解析
 token_auth.py       服务器级 Token 激活闸门（详见下文「首次启动」）
 scheduler_setup.py  APScheduler 调度
+update_check.py     新版本检测（GitHub VERSION，缓存 6 小时）
+backup.py           配置备份/恢复 zip（防 zip-slip，恢复前自动备份）
 ipscan_panel.py     IP扫描整合模块（面板蓝图 /ipscan + 播放重定向 /udp、/hls）
 scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 组播ID/              组播ID种子文件（首次启动拷入 data/ipscan/组播ID/）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.2.1，页面页脚同步显示）
+VERSION             版本号（当前 v1.2.2，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -130,6 +137,8 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 | `measure_seconds` | `[general]` | 断流/卡顿检测持续拉流秒数（默认 30） |
 | `slow_kbps` | `[general]` | 卡顿判定码率阈值 Kbps（默认 800；SD≈1000–2000，HD≈4000–8000） |
 | `stall_seconds` | `[general]` | 停顿判定阈值秒数（默认 3）：拉流中相邻数据块间隔超过此值判卡顿，之后再无数据判断流；判坏复测一次确认 |
+| `auto_failover` / `failover_interval_min` | `[general]` | 节点自动切换开关（默认开）与检测间隔分钟（默认 5） |
+| `task_auto_disable` / `task_fail_threshold` | `[general]` | 扫描任务自动禁用开关（默认开）与连续失败阈值（默认 3） |
 | `api_key` | `[quake]` | Quake 360 的 API Key（必填，免费账户每月约 6000 次额度） |
 | `service_query` | `[quake]` | 默认匹配 udpxy 的查询片段 |
 | `page_size` / `max_pages` | `[quake]` | 每页条数（≤50）/ 翻页数 |
@@ -157,9 +166,11 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 服务端口为 **6605**，反向代理 / 防火墙需放行。
 - 播放依赖本地 PotPlayer（`potplayer://` 协议）。
 - 数据库由程序首次运行时自动创建（`init_db`），无需预置。
-- 断流/卡顿检测、每日验证、定时采集均由 APScheduler 在后台调度；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
+- 断流/卡顿检测、每日验证、定时采集、节点自动切换均由 APScheduler 在后台调度；容器内由 gunicorn（workers=1、threads=8）运行；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+
+- **v1.2.2**：七项改进——节点自动切换（定时检测已选、挂了切同组最快备用、面板看切换记录）、新版本检测提示（缓存 6 小时）、扫描任务连续失败自动禁用（可配阈值/开关）、节点健康分（列表展示排序，流水线与自动切换综合健康分+延迟）、配置备份/恢复 zip（恢复前自动备份）、镜像多架构 amd64+arm64、gunicorn 运行（workers=1 多线程）。
 
 - **v1.2.1**：断流检测改进——停顿间隔判定（`general.stall_seconds` 默认 3 秒）、TS 同步字节/内容假流校验（非 TS 格式保守放行）、m3u8 拉第一个分片实测、判坏复测一次确认、检测并发 50→20。
 

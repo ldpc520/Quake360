@@ -8,8 +8,9 @@ import logging
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
-from config_manager import load_config
+from config_manager import load_config, get_general_bool, get_general_int
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('scheduler')
@@ -51,6 +52,14 @@ def _token_job():
         logger.error('Token 每日校验失败: %s', e)
 
 
+def _failover_job():
+    try:
+        import ipscan_panel
+        ipscan_panel.check_selected_nodes()
+    except Exception as e:
+        logger.error('节点自动切换检测失败: %s', e)
+
+
 def setup_scheduler():
     sched.remove_all_jobs()
     cp = load_config()
@@ -82,6 +91,15 @@ def setup_scheduler():
                           id=f'validate_{hh}', replace_existing=True,
                           misfire_grace_time=1)
             logger.info('已排程 验证: 每天 %02d:15', hh)
+
+    if get_general_bool(cp, 'auto_failover', True):
+        minutes = get_general_int(cp, 'failover_interval_min', 5, 1, 1440)
+        sched.add_job(_failover_job, IntervalTrigger(minutes=minutes),
+                      id='failover', replace_existing=True,
+                      misfire_grace_time=60, max_instances=1)
+        logger.info('已排程 节点自动切换检测: 每 %d 分钟', minutes)
+    else:
+        logger.info('节点自动切换已关闭')
 
     if not sched.running:
         sched.start()

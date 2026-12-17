@@ -75,6 +75,7 @@
       <th data-col="geo"><a class="sort-head {% if sort_col == 'geo' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='geo', sort_order=('desc' if sort_col == 'geo' and sort_order == 'asc' else 'asc')) }}">归属地</a></th>
       <th data-col="channel">频道</th>
       <th data-col="speed"><a class="sort-head {% if sort_col == 'speed_ms' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='speed_ms', sort_order=('desc' if sort_col == 'speed_ms' and sort_order == 'asc' else 'asc')) }}">延迟</a></th>
+      <th data-col="health"><a class="sort-head {% if sort_col == 'health' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='health', sort_order=('asc' if sort_col == 'health' and sort_order == 'desc' else 'desc')) }}">健康分</a></th>
       <th data-col="status"><a class="sort-head {% if sort_col == 'live_status' %}active {{ sort_order }}{% endif %}" href="{{ url_for('index', page=1, region=region, type=type_filter, per_page=per_page, sort='live_status', sort_order=('desc' if sort_col == 'live_status' and sort_order == 'asc' else 'asc')) }}">状态</a></th>
       <th data-col="actions">操作</th>
     </tr>
@@ -111,6 +112,7 @@
         <span class="speed-na">-</span>
         {% endif %}
       </td>
+      <td class="health-cell" title="健康分：延迟/直播状态/连续失效综合，100 满分">{{ row.health if row.health is defined else '-' }}</td>
       {% if row.live_status == 'broken' %}
       <td><span class="badge bad">断流</span></td>
       {% elif row.live_status == 'slow' %}
@@ -131,7 +133,7 @@
       </td>
     </tr>
     {% else %}
-    <tr><td colspan="8" class="empty">暂无有效地址，点击「手动采集」试试</td></tr>
+    <tr><td colspan="9" class="empty">暂无有效地址，点击「手动采集」试试</td></tr>
     {% endfor %}
   </tbody>
 </table>
