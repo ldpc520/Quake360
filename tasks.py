@@ -24,13 +24,17 @@ from quake_scraper import (
     _extract_quota_info, _norm_channel_url, check_reachable,
     probe_hotel_channels,
 )
-from validator import validate_batch, measure_batch, check_m3u8_batch
+from validator import (
+    validate_batch, validate_batch_detailed, measure_batch,
+    check_m3u8_batch_detailed,
+)
 from db import (
     init_db, add_or_update_ip, update_validation, delete_ip,
     get_all_ips, log_daily, update_live_status, delete_live_bad,
     delete_hotel_roots_without_channels, get_hotel_channels, get_ips_export_valid,
     get_stream_check_ips, health_score, channel_fingerprint,
     set_hotel_fingerprint, replace_hotel_channels, hotel_group_name,
+    get_hotel_root, mark_hotel_unverified,
 )
 
 logger = logging.getLogger(__name__)
@@ -226,33 +230,74 @@ def _scrape_nonmulticast(src, pairs, province_kw, timeout, today, found_valid, h
                 log_daily(today, ip, port, province_kw, 'invalid', None)
                 continue
 
-            # 规范化并筛选出真正可访问的 m3u8 频道地址（最多校验前 20 条，asyncio 并发检测，与组播一致）
+            # 规范化并筛选真正可访问的 m3u8 频道（最多校验前 20 条）。
+            # 同酒店限并发+失败串行重试：酒店服务器常限连接，并发打满
+            # 会整批被拒误判全不可访问（单请求却能播）。
             norm_items = [(ch_name, _norm_channel_url(ch_url, ip, port))
                           for ch_name, ch_url in channels[:20]]
             if norm_items:
-                oks = run_async(check_m3u8_batch(
+                checks = run_async(check_m3u8_batch_detailed(
                     [final_url for _, final_url in norm_items], timeout=5))
             else:
-                oks = []
+                checks = []
             valid_channels = []
-            for (ch_name, final_url), ok in zip(norm_items, oks):
+            fail_reasons = []
+            for (ch_name, final_url), (ok, reason) in zip(norm_items, checks):
                 if ok:
                     valid_channels.append((ch_name, final_url))
                 else:
-                    logger.warning(f'[scrape][{matched_src}] {final_url} 频道地址不可访问，丢弃')
+                    fail_reasons.append(reason or '未知原因')
+                    logger.warning(
+                        f'[scrape][{matched_src}] {final_url} '
+                        f'频道地址不可访问（{reason or "未知原因"}）')
 
-            if not valid_channels:
-                logger.warning(f'[scrape][{src["name"]}] {ip}:{port} 接口返回频道但均不可访问，跳过')
-                log_daily(today, ip, port, province_kw, 'invalid', None)
-                continue
-
-            logger.info(f'[scrape][{src["name"]}] {ip}:{port} 通过 {matched_src} 匹配到 {len(valid_channels)} 个有效频道')
-            # 指纹用完整频道表算（明细只存前20条有效频道，指纹不受截断影响）：
+            # 指纹用完整频道表算（明细只存前20条，指纹不受截断影响）：
             # 频道表完全相同的酒店同指纹，面板按指纹归组、切换不跨指纹
             fp, ch_count = channel_fingerprint(
                 [(ch_name, _norm_channel_url(ch_url, ip, port))
                  for ch_name, ch_url in channels])
             dev_url = f'http://{ip}:{port}/'
+
+            if not valid_channels:
+                # 接口可达但频道全失败：不整家丢弃，保留根记录+频道明细
+                # 待下轮验证（列表可见可排查）；按天记连续失效，
+                # 连续 3 天仍全失败删除，真死的酒店不长期留。
+                existing = get_hotel_root(ip, port)
+                fails = 1
+                if existing:
+                    fails = existing.get('consecutive_fails') or 0
+                    if existing.get('last_fail_date') != today:
+                        fails += 1
+                    fails = max(fails, 1)
+                add_or_update_ip(ip, port, province_kw, '', dev_url, 0, today,
+                                 geo, isp, type=stype, source_name=matched_src,
+                                 fingerprint=fp, channel_count=ch_count)
+                for ch_name, final_url in norm_items:
+                    if final_url:
+                        add_or_update_ip(ip, port, province_kw, '', final_url,
+                                         0, today, geo, isp, type=stype,
+                                         channel=ch_name, source_ip=ip,
+                                         source_port=port,
+                                         source_name=matched_src)
+                root_id = mark_hotel_unverified(ip, port, fails, today)
+                from collections import Counter
+                top_reason = (Counter(fail_reasons).most_common(1)[0][0]
+                              if fail_reasons else '无可校验频道地址')
+                log_daily(today, ip, port, province_kw, 'invalid', None)
+                if fails >= 3 and root_id:
+                    delete_ip(root_id)
+                    logger.warning(
+                        f'[scrape][{src["name"]}] {ip}:{port} 接口可达但频道'
+                        f'连续 {fails} 天全不可访问（主因：{top_reason}），删除')
+                else:
+                    logger.warning(
+                        f'[scrape][{src["name"]}] {ip}:{port} 接口返回 '
+                        f'{len(channels)} 个频道但校验全失败（主因：{top_reason}），'
+                        f'保留根记录待下轮验证（连续失效 {fails} 天，满 3 天删除）')
+                    found_valid.append(dev_url)
+                continue
+
+            logger.info(f'[scrape][{src["name"]}] {ip}:{port} 通过 {matched_src} 匹配到 {len(valid_channels)} 个有效频道')
             add_or_update_ip(ip, port, province_kw, '', dev_url, 0, today, geo, isp,
                              type=stype, source_name=matched_src,
                              fingerprint=fp, channel_count=ch_count)
@@ -404,14 +449,23 @@ def _run_validate():
 
     flat = [(i, url) for i, (r, urls) in enumerate(validate_items)
             for url, _ in urls]
-    results = run_async(validate_batch([url for _, url in flat], timeout=timeout))
+    # 同主机限并发+酒店频道失败串行重试，避免限连接酒店被整批误判
+    results = run_async(validate_batch_detailed(
+        [url for _, url in flat], timeout=timeout))
     by_item = {}
     for (i, _url), res in zip(flat, results):
         by_item.setdefault(i, []).append(res)
 
     to_delete = []
     for i, (r, urls) in enumerate(validate_items):
-        item_results = by_item.get(i, [])
+        detailed = by_item.get(i, [])
+        item_results = [(ok, speed) for ok, speed, _reason in detailed]
+        if r.get('type') == '酒店' and not r.get('channel'):
+            for (url, _ch_id), (ch_ok, _s, reason) in zip(urls, detailed):
+                if not ch_ok:
+                    logger.warning(
+                        f'[validate] 酒店 {r["ip"]}:{r["port"]} 频道 {url} '
+                        f'验证失败（{reason or "未知原因"}）')
         # 抽到的频道明细各自更新状态
         for (url, ch_id), (ch_ok, ch_speed) in zip(urls, item_results):
             if ch_id and ch_id != r['id']:
@@ -483,6 +537,12 @@ def _run_stream_check():
                 update_live_status(ch_id, m['status'], m['speed_ms'],
                                    m['kbps'], today)
         agg = _aggregate_measure(item_results)
+        if agg['status'] != 'valid' and r.get('type') == '酒店':
+            reasons = [m.get('reason') for m in item_results if m.get('reason')]
+            if reasons:
+                logger.warning(
+                    f'[streamcheck] 酒店 {r["ip"]}:{r["port"]} 判定 '
+                    f'{agg["status"]}（{"；".join(reasons)}）')
         # 酒店根记录也更新聚合状态，否则设备列表一直显示「未检测」
         update_live_status(r['id'], agg['status'], agg['speed_ms'],
                            agg['kbps'], today)

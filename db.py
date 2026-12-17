@@ -415,6 +415,42 @@ def delete_hotel_roots_without_channels():
         return n
 
 
+def get_hotel_root(ip, port):
+    """取酒店设备根记录（channel IS NULL），无则 None。"""
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            """SELECT * FROM ips WHERE ip=? AND port=? AND type='酒店'
+               AND channel IS NULL""", (ip, port)).fetchone()
+        return dict(row) if row else None
+
+
+def mark_hotel_unverified(ip, port, fails, today):
+    """酒店接口可达但频道校验全失败时保留根记录待下轮验证。
+
+    根记录保持 status='valid'（地址列表可见、可排查），但记连续失效
+    次数与失效日期，连续 3 天仍全失败由调用方删除（真死不长期留）；
+    频道明细标 invalid，下轮验证抽样会退而抽任意频道探测，
+    通了自动恢复 valid 并清零失效计数。返回根记录 id 或 None。
+    """
+    with _lock, _conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            """UPDATE ips SET status='valid', consecutive_fails=?,
+               last_fail_date=?, live_status=NULL, live_kbps=NULL
+               WHERE ip=? AND port=? AND type='酒店' AND channel IS NULL""",
+            (fails, today, ip, port))
+        c.execute(
+            """UPDATE ips SET status='invalid', consecutive_fails=?,
+               last_fail_date=?, live_status='broken', live_kbps=NULL
+               WHERE ip=? AND port=? AND type='酒店' AND channel IS NOT NULL""",
+            (fails, today, ip, port))
+        row = c.execute(
+            """SELECT id FROM ips WHERE ip=? AND port=? AND type='酒店'
+               AND channel IS NULL""", (ip, port)).fetchone()
+        conn.commit()
+        return row['id'] if row else None
+
+
 def get_hotel_channels(ip, port, valid_only=True):
     """返回某酒店设备下的所有频道记录 [(row_dict), ...]，用于列表随机抽取展示。"""
     with _lock, _conn() as conn:

@@ -10,37 +10,167 @@
 """
 import asyncio
 import time
+from collections import Counter, defaultdict
+from contextlib import asynccontextmanager
+from urllib.parse import urlparse
+
 import aiohttp
 
 from netguard import safe_aiohttp_get
 
+# 同一主机（酒店服务器）并发上限：酒店设备常限并发/限连接，一次打 20 条
+# 会被整批拒绝、误判全不可访问（单请求却能播）。整体并发不变，只限同主机。
+PER_HOST_CONCURRENCY = 3
 
-async def validate_one(session, play_url, timeout):
+
+def _host_key(url):
+    try:
+        p = urlparse(url or '')
+        if p.hostname:
+            return f'{p.hostname}:{p.port or (443 if p.scheme == "https" else 80)}'
+    except ValueError:
+        pass
+    return str(url)
+
+
+class _HostLimiter:
+    """按 host:port 分组限流的信号量集合（同一批检测内共用）。"""
+
+    def __init__(self, per_host=PER_HOST_CONCURRENCY):
+        self.per_host = max(1, per_host)
+        self._sems = {}
+
+    @asynccontextmanager
+    async def slot(self, url):
+        key = _host_key(url)
+        sem = self._sems.get(key)
+        if sem is None:
+            sem = self._sems[key] = asyncio.Semaphore(self.per_host)
+        async with sem:
+            yield
+
+
+def _exc_reason(e):
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        return '请求超时'
+    text = str(e).strip()
+    return f'{type(e).__name__}: {text}'[:160] if text else type(e).__name__
+
+
+async def _retry_failed_by_host(session, urls, indices, run_one, delay=0.3):
+    """失败项按主机分组串行重试一次（不同主机仍并行）。
+
+    run_one(session, url) -> 结果；返回 {index: 结果}。
+    同酒店串行重试避开限并发，间隔 delay 秒让服务器缓口气。
+    """
+    by_host = defaultdict(list)
+    for i in indices:
+        by_host[_host_key(urls[i])].append(i)
+
+    async def _host_serial(idxs):
+        out = {}
+        for pos, i in enumerate(idxs):
+            if pos and delay:
+                await asyncio.sleep(delay)
+            out[i] = await run_one(session, urls[i])
+        return out
+
+    merged = {}
+    for out in await asyncio.gather(
+            *[_host_serial(idxs) for idxs in by_host.values()]):
+        merged.update(out)
+    return merged
+
+
+async def validate_one_detailed(session, play_url, timeout):
+    """快速首包检测，返回 (ok, speed_ms, reason)；reason 供日志定位。
+
+    m3u8 播放列表常不足 4KB：含 #EXTM3U 即有效，不按连续流的
+    4096 字节门槛误判（酒店频道正是这种）。
+    """
     start = time.monotonic()
     try:
         async with safe_aiohttp_get(session, play_url, timeout) as resp:
-            if resp is None or resp.status != 200:
-                return False, None
+            if resp is None:
+                return False, None, '安全校验未通过或重定向过多'
+            if resp.status != 200:
+                return False, None, f'HTTP {resp.status}'
+            ctype = (resp.headers.get('Content-Type') or '').lower()
+            playlist = _is_playlist_url(play_url, ctype)
             got = 0
+            sample = bytearray()
             async for chunk in resp.content.iter_chunked(4096):
                 got += len(chunk)
-                if got >= 4096:   # 收到足够数据即判定为有效流
+                if len(sample) < 65536:
+                    sample += chunk[:65536 - len(sample)]
+                if playlist:
+                    if b'#EXTM3U' in sample:
+                        break
+                    if got >= 65536:
+                        break
+                elif got >= 4096:   # 收到足够数据即判定为有效流
                     break
+            elapsed = round((time.monotonic() - start) * 1000, 1)
+            if b'#EXTM3U' in sample:
+                return True, elapsed, ''
+            if playlist:
+                return False, None, f'响应无 #EXTM3U（{got} 字节）'
             if got < 4096:
                 # 空响应/短流立刻结束：200 也不算有效
-                return False, None
-            elapsed = (time.monotonic() - start) * 1000
-            return True, round(elapsed, 1)
-    except Exception:
-        return False, None
+                return False, None, f'数据不足（{got} 字节）'
+            return True, elapsed, ''
+    except Exception as e:
+        return False, None, _exc_reason(e)
+
+
+async def validate_one(session, play_url, timeout):
+    ok, speed, _reason = await validate_one_detailed(session, play_url, timeout)
+    return ok, speed
+
+
+async def validate_batch_detailed(play_urls, timeout=8, concurrency=30,
+                                  per_host=PER_HOST_CONCURRENCY,
+                                  retry_delay=0.3):
+    """并发验证一批播放地址，返回 [(ok, speed_ms, reason), ...]。
+
+    同主机限并发 per_host；失败的 m3u8/同主机多条（酒店频道特征）
+    按主机串行重试一次，重试成功算有效。
+    """
+    limiter = _HostLimiter(per_host)
+
+    async def _one(session, url):
+        async with limiter.slot(url):
+            return await validate_one_detailed(session, url, timeout)
+
+    connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        results = list(await asyncio.gather(
+            *[_one(session, url) for url in play_urls]))
+        host_counts = Counter(_host_key(u) for u in play_urls)
+        retry_idx = [i for i, (ok, _s, _r) in enumerate(results)
+                     if not ok and (_is_playlist_url(play_urls[i], '')
+                                    or host_counts[_host_key(play_urls[i])] > 1)]
+        if retry_idx:
+            if retry_delay:
+                await asyncio.sleep(retry_delay)
+            retries = await _retry_failed_by_host(
+                session, play_urls, retry_idx,
+                lambda s, u: validate_one_detailed(s, u, timeout),
+                delay=retry_delay)
+            for i, retry in retries.items():
+                if retry[0]:
+                    results[i] = retry
+                elif retry[2] and retry[2] != results[i][2]:
+                    results[i] = (False, None,
+                                  f'{results[i][2]}；串行重试仍失败：{retry[2]}')
+        return results
 
 
 async def validate_batch(play_urls, timeout=8, concurrency=30):
     """并发验证一批播放地址，返回与输入等长的 [(ok, speed_ms), ...]。"""
-    connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        tasks = [validate_one(session, url, timeout) for url in play_urls]
-        return await asyncio.gather(*tasks)
+    detailed = await validate_batch_detailed(
+        play_urls, timeout=timeout, concurrency=concurrency)
+    return [(ok, speed) for ok, speed, _r in detailed]
 
 
 def run_validation(play_urls, timeout=8):
@@ -146,9 +276,12 @@ async def _measure_stream(session, url, timeout, window, slow_kbps,
     hit_cap = False
     try:
         async with safe_aiohttp_get(session, url, req_timeout) as resp:
-            if resp is None or resp.status != 200:
+            if resp is None:
                 return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                        'max_gap': None}
+                        'max_gap': None, 'reason': '安全校验未通过或重定向过多'}
+            if resp.status != 200:
+                return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                        'max_gap': None, 'reason': f'HTTP {resp.status}'}
             ctype = (resp.headers.get('Content-Type') or '').lower()
             iterator = resp.content.iter_any().__aiter__()
             while True:
@@ -182,13 +315,14 @@ async def _measure_stream(session, url, timeout, window, slow_kbps,
                     break
                 if window and now - start >= window:
                     break
-    except Exception:
+    except Exception as e:
         return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                'max_gap': round(max_gap, 2) if last_chunk_at else None}
+                'max_gap': round(max_gap, 2) if last_chunk_at else None,
+                'reason': _exc_reason(e)}
     elapsed = time.monotonic() - start
     if got == 0 or first_byte_ms is None:
         return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                'max_gap': None}
+                'max_gap': None, 'reason': '无数据（首包超时或空响应）'}
     # 尾部停顿：最后一块之后到检测结束仍无数据
     tail_gap = elapsed - (last_chunk_at - start)
     stalled_then_dead = False
@@ -209,14 +343,19 @@ async def _measure_stream(session, url, timeout, window, slow_kbps,
         'kbps': round(kbps, 1),
         'max_gap': round(max_gap, 2),
     }
+    result['reason'] = ''
     if _content_is_fake(bytes(sample), ctype, kbps, slow_kbps):
         result['status'] = 'broken'
+        result['reason'] = '内容校验为假流（错误页/非流数据）'
     elif stalled_then_dead:
         result['status'] = 'broken'
+        result['reason'] = f'停顿 {max_gap:.1f} 秒后无数据'
     elif max_gap > stall_seconds:
         result['status'] = 'slow'
+        result['reason'] = f'停顿 {max_gap:.1f} 秒'
     elif kbps < slow_kbps:
         result['status'] = 'slow'
+        result['reason'] = f'码率 {kbps:.0f}kbps 低于阈值 {slow_kbps}kbps'
     return result
 
 
@@ -236,21 +375,25 @@ async def _measure_playlist(session, play_url, timeout, window, slow_kbps,
     start = time.monotonic()
     try:
         async with safe_aiohttp_get(session, play_url, timeout) as resp:
-            if resp is None or resp.status != 200:
+            if resp is None:
                 return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                        'max_gap': None}
+                        'max_gap': None, 'reason': '安全校验未通过或重定向过多'}
+            if resp.status != 200:
+                return {'status': 'broken', 'speed_ms': None, 'kbps': None,
+                        'max_gap': None, 'reason': f'HTTP {resp.status}'}
             data = await resp.content.read(256 * 1024)
             final_url = str(resp.url)
-    except Exception:
+    except Exception as e:
         return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                'max_gap': None}
+                'max_gap': None, 'reason': _exc_reason(e)}
     if b'#EXTM3U' not in data:
         return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                'max_gap': None}
+                'max_gap': None,
+                'reason': f'响应无 #EXTM3U（{len(data)} 字节）'}
     seg_url = _first_segment_url(data.decode('utf-8', 'ignore'), final_url)
     if not seg_url:
         return {'status': 'broken', 'speed_ms': None, 'kbps': None,
-                'max_gap': None}
+                'max_gap': None, 'reason': '播放列表无分片'}
     if depth < 1 and _is_playlist_url(seg_url, ''):
         return await _measure_playlist(session, seg_url, timeout, window,
                                        slow_kbps, stall_seconds, depth + 1)
@@ -285,33 +428,39 @@ _RANK = {'broken': 0, 'slow': 1, 'valid': 2}
 
 async def measure_batch(play_urls, timeout=8, window=5, slow_kbps=800,
                         concurrency=20, stall_seconds=3,
-                        retry_bad=True, retry_delay=2.0):
-    """并发持续拉流测速，返回与输入等长的结果列表。
+                        retry_bad=True, retry_delay=2.0,
+                        per_host=PER_HOST_CONCURRENCY):
+    """并发持续拉流测速，返回与输入等长的结果列表（含 reason）。
 
-    并发默认 20（原 50 易互相抢带宽把好源测成卡顿）。
-    判 broken/slow 的间隔 retry_delay 秒复测一次，取较好结果：
-    复测转好按好算，两次都坏才定性坏，减少网络抖动误删。
+    并发默认 20（原 50 易互相抢带宽把好源测成卡顿），同主机另限
+    per_host（酒店限并发时同酒店多频道不互相挤死）。
+    判 broken/slow 的间隔 retry_delay 秒复测一次，复测按主机串行，
+    取较好结果：复测转好按好算，两次都坏才定性坏。
     """
+    limiter = _HostLimiter(per_host)
+
+    async def _one(session, url):
+        async with limiter.slot(url):
+            return await measure_one(session, url, timeout, window,
+                                     slow_kbps, stall_seconds=stall_seconds)
+
     connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
-        results = await asyncio.gather(*[
-            measure_one(session, url, timeout, window, slow_kbps,
-                        stall_seconds=stall_seconds)
-            for url in play_urls
-        ])
-        results = list(results)
+        results = list(await asyncio.gather(
+            *[_one(session, url) for url in play_urls]))
         if retry_bad:
             bad_idx = [i for i, r in enumerate(results)
                        if r['status'] != 'valid']
             if bad_idx:
                 if retry_delay:
                     await asyncio.sleep(retry_delay)
-                retries = await asyncio.gather(*[
-                    measure_one(session, play_urls[i], timeout, window,
-                                slow_kbps, stall_seconds=stall_seconds)
-                    for i in bad_idx
-                ])
-                for i, retry in zip(bad_idx, retries):
+                retries = await _retry_failed_by_host(
+                    session, play_urls, bad_idx,
+                    lambda s, u: measure_one(
+                        s, u, timeout, window, slow_kbps,
+                        stall_seconds=stall_seconds),
+                    delay=0.3)
+                for i, retry in retries.items():
                     if _RANK[retry['status']] >= _RANK[results[i]['status']]:
                         results[i] = retry
         return results
@@ -329,30 +478,73 @@ def run_measure(play_urls, timeout=8, window=5, slow_kbps=800,
     )
 
 
-async def check_m3u8_one(session, url, timeout):
-    """异步校验单个 m3u8 频道播放地址：HTTP 200 且响应体含 #EXTM3U 才有效。
+async def check_m3u8_one_detailed(session, url, timeout):
+    """校验单个 m3u8 频道：HTTP 200 且含 #EXTM3U 才有效，返回 (ok, reason)。
 
     不再仅凭 Content-Type 或 URL 后缀放行（错误页也可能带 .m3u8 后缀返回 200）。
     """
+    if not url:
+        return False, '地址为空或非 http(s)'
     try:
         async with safe_aiohttp_get(session, url, timeout) as resp:
-            if resp is None or resp.status != 200:
-                return False
+            if resp is None:
+                return False, '安全校验未通过或重定向过多'
+            if resp.status != 200:
+                return False, f'HTTP {resp.status}'
             data = await resp.content.read(64 * 1024)
-            return b'#EXTM3U' in data
-    except Exception:
-        return False
+            if b'#EXTM3U' in data:
+                return True, ''
+            return False, f'响应无 #EXTM3U（{len(data)} 字节）'
+    except Exception as e:
+        return False, _exc_reason(e)
+
+
+async def check_m3u8_one(session, url, timeout):
+    ok, _reason = await check_m3u8_one_detailed(session, url, timeout)
+    return ok
+
+
+async def check_m3u8_batch_detailed(urls, timeout=5, concurrency=30,
+                                    per_host=PER_HOST_CONCURRENCY,
+                                    retry_delay=0.3):
+    """校验一批 m3u8 频道地址，返回 [(ok, reason), ...]，顺序与输入一致。
+
+    同一酒店同主机限并发 per_host（原并发 30 打同一酒店会被限连接
+    整批拒绝、误判全不可访问）；失败的按主机串行重试一次，
+    重试成功算有效，仍失败 reason 含两次原因供日志定位。
+    """
+    limiter = _HostLimiter(per_host)
+
+    async def _one(session, url):
+        async with limiter.slot(url):
+            return await check_m3u8_one_detailed(session, url, timeout)
+
+    connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        results = list(await asyncio.gather(
+            *[_one(session, url) for url in urls]))
+        failed = [i for i, (ok, _r) in enumerate(results) if not ok and urls[i]]
+        if failed:
+            if retry_delay:
+                await asyncio.sleep(retry_delay)
+            retries = await _retry_failed_by_host(
+                session, urls, failed,
+                lambda s, u: check_m3u8_one_detailed(s, u, timeout),
+                delay=retry_delay)
+            for i, retry in retries.items():
+                if retry[0]:
+                    results[i] = retry
+                elif retry[1] and retry[1] != results[i][1]:
+                    results[i] = (False,
+                                  f'{results[i][1]}；串行重试仍失败：{retry[1]}')
+        return results
 
 
 async def check_m3u8_batch(urls, timeout=5, concurrency=30):
-    """并发校验一批 m3u8 频道地址（与 validate_batch 同一套 asyncio 机制）。
-
-    返回与输入等长的 [bool, ...]，顺序与输入一致。
-    """
-    connector = aiohttp.TCPConnector(limit=concurrency, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        tasks_l = [check_m3u8_one(session, url, timeout) for url in urls]
-        return await asyncio.gather(*tasks_l)
+    """并发校验一批 m3u8 频道地址，返回与输入等长的 [bool, ...]。"""
+    detailed = await check_m3u8_batch_detailed(
+        urls, timeout=timeout, concurrency=concurrency)
+    return [ok for ok, _r in detailed]
 
 
 def run_check_m3u8(urls, timeout=5, concurrency=30):
