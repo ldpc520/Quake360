@@ -19,7 +19,6 @@ if hasattr(time, 'tzset'):
         pass
 
 from datetime import date
-from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse
 
 from flask import (
@@ -29,8 +28,9 @@ from flask import (
 from config_manager import (
     atomic_write_text, is_default_password, load_config, verify_password,
     get_bind_host, get_regions, get_quake_config, get_sources,
-    save_structured_config, get_token_url,
+    save_structured_config, get_token_url, get_log_max_mb,
 )
+from log_handler import TrimmingFileHandler, apply_log_limit
 import token_auth
 from db import (
     init_db, get_valid_ips, get_history, get_all_ips, count_live_broken,
@@ -130,9 +130,10 @@ def _ensure_csrf_token():
 
 
 def _setup_logging():
-    """统一日志：写 data/app.log（Rotating，最多 3 份备份）并同步输出到控制台。
+    """统一日志：写 data/app.log 并同步输出到控制台。
     各业务模块统一用 logging.getLogger(__name__) 打点；页面 /logs 读取同一份
-    app.log，因此不再需要把 stdout 重定向到文件。"""
+    app.log。日志大小上限由配置 general.log_max_mb 控制（默认 10MB）：
+    达到上限自动删除旧日志、保留最新一半，不生成轮转备份（见 log_handler）。"""
     log_dir = os.path.join(BASE, 'data')
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, 'app.log')
@@ -143,21 +144,31 @@ def _setup_logging():
         '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S',
     )
-    has_file = any(isinstance(h, RotatingFileHandler) for h in logger.handlers)
+    apply_log_limit(logger, log_path, get_log_max_mb() * 1024 * 1024, fmt)
     has_console = any(
-        isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler)
+        isinstance(h, logging.StreamHandler)
+        and not isinstance(h, logging.FileHandler)
         for h in logger.handlers
     )
-    if not has_file:
-        file_handler = RotatingFileHandler(
-            log_path, maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
-        )
-        file_handler.setFormatter(fmt)
-        logger.addHandler(file_handler)
     if not has_console:
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(fmt)
         logger.addHandler(stream_handler)
+
+
+def _apply_log_limits():
+    """配置保存/恢复后立即应用日志上限（运行+扫描日志，无需重启）。"""
+    max_bytes = get_log_max_mb(load_config()) * 1024 * 1024
+    fmt = logging.Formatter(
+        '%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+    apply_log_limit(logging.getLogger(),
+                    os.path.join(BASE, 'data', 'app.log'), max_bytes, fmt)
+    try:
+        ipscan_panel.apply_scanner_log_limit(max_bytes)
+    except Exception:
+        pass
 
 
 _setup_logging()
@@ -394,6 +405,7 @@ def _config_context(cp=None):
         'task_fail_threshold': cp.get('general', 'task_fail_threshold', fallback='3'),
         'remove_timeout_nodes': cp.get('general', 'remove_timeout_nodes', fallback='true').strip().lower()
                       in ('1', 'true', 'yes', 'on', '是'),
+        'log_max_mb': str(get_log_max_mb(cp)),
         **quake,
     }
     region_rows = [
@@ -492,6 +504,7 @@ def config():
             'task_auto_disable': request.form.get('task_auto_disable', ''),
             'task_fail_threshold': request.form.get('task_fail_threshold', ''),
             'remove_timeout_nodes': request.form.get('remove_timeout_nodes', ''),
+            'log_max_mb': request.form.get('log_max_mb', ''),
             'api_key': request.form.get('api_key', ''),
             'geo_field': request.form.get('geo_field', ''),
             'page_size': request.form.get('page_size', ''),
@@ -530,6 +543,7 @@ def config():
                 if not 1 <= scan_interval_min <= 1440:
                     raise ValueError('扫描间隔必须是 1-1440 的整数分钟')
             save_structured_config(settings, region_rows)
+            _apply_log_limits()
             if scan_interval_min is not None:
                 ipscan_panel.set_scan_interval_min(scan_interval_min)
             scheduler_setup.setup_scheduler()
@@ -577,6 +591,7 @@ def backup_import():
     except ValueError as e:
         return redirect(url_for('config', tab='backup', backup_error=str(e)))
     try:
+        _apply_log_limits()
         scheduler_setup.setup_scheduler()
     except Exception:
         pass

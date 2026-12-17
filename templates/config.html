@@ -111,6 +111,11 @@
           <small>节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务（保留任务可在「扫描任务」TAB 重新启用）；已选节点被移除会自动切同组可用节点。</small>
         </label>
         <label class="field">
+          <span>日志大小上限（MB）</span>
+          <input type="number" name="log_max_mb" value="{{ settings.log_max_mb }}" min="1" max="1024" required>
+          <small>运行日志与扫描日志各自的上限（默认 10MB）；达到上限自动删除旧日志、保留最新一半，不生成备份文件，保存后立即生效。</small>
+        </label>
+        <label class="field">
           <span>扫描间隔（分钟）</span>
           <input type="number" name="scan_interval_min" value="{{ scan_interval_min }}" min="1" max="1440" required>
           <small>扫描任务每隔多少分钟自动扫描一次（原系统配置页的扫描间隔，已并入这里）。</small>

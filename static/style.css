@@ -121,7 +121,7 @@ body {
 .btn-icon-play { color: var(--ok); border-color: rgba(32,165,58,.4); }
 .btn-icon-play:hover { border-color: var(--ok); background: rgba(32,165,58,.12); }
 .btn-icon-del { color: var(--bad); border-color: rgba(231,76,60,.4); }
-.btn-icon-del:hover { border-color: var(--bad); background: rgba(231,76,60,.1); }
+.btn-icon-del:hover { border-color: var(--bad); background: var(--bad); color: #fff; }
 
 .empty { text-align: center; color: var(--muted); padding: 30px; }
 
@@ -327,6 +327,12 @@ textarea {
   border-radius: 6px; padding: 6px 14px; font-size: 13px; }
 .config-tab-panel .btn:hover, .config-tab-panel .btn-primary:hover {
   background: var(--accent); color: #fff; }
+/* 删除类按钮红色（权重须盖过上面的 .config-tab-panel .btn 绿色，
+   否则搜索来源/地区行删除按钮会被刷成绿色） */
+.config-tab-panel .btn-danger, .btn-danger {
+  background: #fff; color: var(--bad); border: 1px solid var(--bad); }
+.config-tab-panel .btn-danger:hover, .btn-danger:hover {
+  background: var(--bad); color: #fff; }
 .config-tab-panel .msg-success { background: rgba(32,165,58,.12); color: var(--accent-dark); }
 .config-tab-panel .msg-error { background: rgba(231,76,60,.1); color: var(--bad); }
 .config-wrap .hint { color: var(--muted); }

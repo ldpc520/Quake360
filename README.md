@@ -1,6 +1,6 @@
 # Quake360 — IPTV 组播地址自动采集与监控系统
 
-当前版本：**v1.2.5**（版本号在 `VERSION` 文件，发版时递增）
+当前版本：**v1.2.6**（版本号在 `VERSION` 文件，发版时递增）
 
 基于 Flask + APScheduler + Quake(360) API 的组播（udpxy）IP 自动抓取、拉流验证、断流/卡顿检测与 Web 管理界面（宝塔风格主题）。Docker 镜像 `ken01982/quake360`，可一键部署于 NAS、云服务器或局域网，部署零手动命令。
 
@@ -21,6 +21,7 @@
 - **扫描任务自动清理**（默认开）：任务连续 3 次（可配）扫描无有效节点自动禁用（保留可恢复）；刚导入还没扫过的不会被禁用。
 - **新版本检测**：登录后顶栏自动检测 GitHub 最新 VERSION（缓存 6 小时，失败静默），有新版提示拉镜像升级。
 - **配置备份/恢复**：配置页一键导出备份 zip（主配置+扫描任务配置+组播ID+选中节点，不含会话密钥；含 API Key 与密码哈希，妥善保管），导入恢复前自动备份当前配置。
+- **日志大小上限**：运行日志 `data/app.log` 与扫描日志 `data/ipscan/scanner.log` 各自受配置页「通用设置 · 日志大小上限（MB）」控制（默认 10MB，`general.log_max_mb`）；写入时检查，达到上限自动删除旧日志、保留最新一半（对齐行首），不生成 `.1` 轮转备份（旧备份启动时清理），保存后立即生效、无需重启，清理后继续正常写入。
 - **节点面板与扫描（整合 ipscan）**：顶栏一层导航「地址列表 / 节点面板 / 历史 / 配置 / 日志」——节点选择/测速/整套组播ID在「节点面板」，扫描任务、工具箱（酒店频道查询等）、系统概览并入「配置」页 TAB（通用设置含扫描间隔与改密），扫描日志并入「日志」页 TAB；播放重定向 `/udp/<分组>/<频道>`、`/hls/<分组>/<路径>` 与 Quake360 共用 6605 端口（原 ipscan 播放地址只需把端口 6603 改为 6605）。登录与 Token 激活共用一套，不用二次登录；扫描器后台线程随容器启动（`ENABLE_SCANNER=0` 可关）。
 
 ## 目录结构
@@ -38,13 +39,14 @@ token_auth.py       服务器级 Token 激活闸门（详见下文「首次启�
 scheduler_setup.py  APScheduler 调度
 update_check.py     新版本检测（GitHub VERSION，缓存 6 小时）
 backup.py           配置备份/恢复 zip（防 zip-slip，恢复前自动备份）
+log_handler.py      日志大小上限清理（超限删旧保留最新一半）
 ipscan_panel.py     节点面板/扫描整合模块（内部 API 蓝图 /ipscan + 播放重定向 /udp、/hls）
 scanner.py          IP扫描引擎（后台线程，写锁与面板共用）
 组播ID/              组播ID种子文件（首次启动拷入 data/ipscan/组播ID/）
 templates/ static/  前端页面与静态资源
 Dockerfile          Docker 构建（非 root 运行，入口脚本自动修正 data 权限）
 entrypoint.sh       容器入口：修正 data 卷权限后降权启动
-VERSION             版本号（当前 v1.2.5，页面页脚同步显示）
+VERSION             版本号（当前 v1.2.6，页面页脚同步显示）
 docker-compose.yml  一键运行
 .github/workflows/  推送 GitHub 后自动构建镜像到 GHCR / Docker Hub
 ```
@@ -145,6 +147,7 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 | `auto_failover` / `failover_interval_min` | `[general]` | 节点自动切换开关（默认开）与检测间隔分钟（默认 5） |
 | `task_auto_disable` / `task_fail_threshold` | `[general]` | 扫描任务自动禁用开关（默认开）与连续失败阈值（默认 3） |
 | `remove_timeout_nodes` | `[general]` | 测速超时节点移除开关（默认开）：面板测速复测仍超时的节点自动移除并禁用对应扫描任务 |
+| `log_max_mb` | `[general]` | 日志大小上限 MB（默认 10，1-1024）：运行日志与扫描日志各自上限，达到自动删旧保留最新一半、无轮转备份，保存立即生效 |
 | `api_key` | `[quake]` | Quake 360 的 API Key（必填，免费账户每月约 6000 次额度） |
 | `service_query` | `[quake]` | 默认匹配 udpxy 的查询片段 |
 | `page_size` / `max_pages` | `[quake]` | 每页条数（≤50）/ 翻页数 |
@@ -175,6 +178,7 @@ Linux 云服务器也可直接用 `run.sh`（自动建虚拟环境并安装依�
 - 断流/卡顿检测、每日验证、定时采集、节点自动切换均由 APScheduler 在后台调度；容器内由 gunicorn（workers=1、threads=8）运行；IP扫描器为独立后台线程（`ENABLE_SCANNER` 控制）；均可在 Web 界面手动触发。
 
 ## 更新日志
+- **v1.2.6**：系统概览 TAB 去掉底部「进入节点面板 / 查看扫描日志 / 通用设置」三个重复按钮；搜索来源等删除按钮改红色（红边红字白底、悬停红底白字，修复配置页样式权重把删除按钮刷成绿色，扫描任务/工具箱删除、清空日志一并统一）；新增日志大小上限——配置页通用设置「日志大小上限（MB）」默认 10MB（`general.log_max_mb`），运行日志与扫描日志达到上限自动删除旧日志保留最新一半、不生成轮转备份，保存立即生效。
 - **v1.2.5**：导航整合——去掉「IP扫描」入口及子菜单，顶栏一层「地址列表 / 节点面板 / 历史 / 配置 / 日志」；配置页改 TAB 切换（通用设置含原系统配置的扫描间隔与改密 / Quake API / 搜索来源 / 地区与组播ID / 扫描任务 / 工具箱 / 系统概览 / 备份恢复，手机 TAB 可横向滚动）；日志页 TAB 合并运行日志与扫描日志；旧 `/ipscan/*` 页面地址 302 跳新位置对应 TAB，公开面板 `/`、登录 `/admin.php`、播放接口不变。
 - **v1.2.4**：修复节点面板底部「最近自动切换」HTML 标签被转义原样显示（改模板渲染，原因显示中文卡顿/断流/超时）；手机端分组卡片复制/清除/整套ID按钮溢出边框（窄屏按钮组换行到卡片内、地址断行，公开/登录后一致）；测速超时节点直接移除——复测仍超时才删节点并禁用对应扫描任务（保留可重新启用，配置页 `remove_timeout_nodes` 默认开可关），已选节点被移除自动切同组最快可用、无可用清除已选。
 - **v1.2.3**：时区校准为中国时区——Docker 镜像内置 `TZ=Asia/Shanghai`（含 `/etc/localtime`），调度器与 CronTrigger 显式 `Asia/Shanghai`，compose 示例加 `environment: TZ=Asia/Shanghai`，本地运行未设 TZ 时程序默认北京时间（Windows 无 tzset 容错）；日志/面板时间/定时整点不再差 8 小时。Quake API 查询仍用 UTC 不变。

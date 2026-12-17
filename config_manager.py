@@ -139,6 +139,10 @@ task_fail_threshold = 3
 ; 测速超时节点移除：节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务
 remove_timeout_nodes = true
 
+; 日志大小上限（MB）：运行日志 app.log 与扫描日志 scanner.log 各自的上限，
+; 达到上限自动删除旧日志、保留最新一半，不生成轮转备份；保存后立即生效
+log_max_mb = 10
+
 [quake]
 ; ===== Quake 360 网络空间测绘（官方 API，免费账户每月约 6000 次额度，每页最多 50 条）=====
 ; 在 https://quake.360.net 登录 → 右上角头像 → 个人中心 / API KEY 里生成，把值填到下面。
@@ -275,6 +279,30 @@ def get_general_int(cp, key, fallback, lo=None, hi=None):
     if hi is not None:
         v = min(hi, v)
     return v
+
+
+LOG_MAX_MB_DEFAULT = 10
+LOG_MAX_MB_MIN = 1
+LOG_MAX_MB_MAX = 1024
+
+
+def get_log_max_mb(cp=None):
+    """日志大小上限（MB，默认 10，钳制 1-1024）。
+
+    cp 为空时只读现有配置文件、不触发 ensure_config 写默认配置，
+    供日志 handler 在应用启动早期（配置可能尚未生成）安全调用。
+    """
+    if cp is None:
+        if not os.path.exists(CONFIG_PATH):
+            return LOG_MAX_MB_DEFAULT
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.optionxform = str
+        try:
+            cp.read(CONFIG_PATH, encoding='utf-8')
+        except (OSError, configparser.Error):
+            return LOG_MAX_MB_DEFAULT
+    return get_general_int(cp, 'log_max_mb', LOG_MAX_MB_DEFAULT,
+                           LOG_MAX_MB_MIN, LOG_MAX_MB_MAX)
 
 
 def get_quake_config(cp=None):
@@ -541,6 +569,9 @@ def save_structured_config(settings, region_rows):
         settings, 'task_fail_threshold', '任务自动禁用阈值', 1, 30,
     ) if str(settings.get('task_fail_threshold', '')).strip() else 3
     remove_timeout_nodes = bool(settings.get('remove_timeout_nodes')) if 'remove_timeout_nodes' in settings else get_general_bool(load_config(), 'remove_timeout_nodes', True)
+    log_max_mb = _parse_int_setting(
+        settings, 'log_max_mb', '日志大小上限', LOG_MAX_MB_MIN, LOG_MAX_MB_MAX,
+    ) if str(settings.get('log_max_mb', '')).strip() else get_log_max_mb(load_config())
     validate_timeout = _parse_int_setting(
         settings, 'validate_timeout', '拉流验证超时', 1, 120,
     )
@@ -652,6 +683,7 @@ def save_structured_config(settings, region_rows):
         'task_auto_disable': 'true' if task_auto_disable else 'false',
         'task_fail_threshold': str(task_fail_threshold),
         'remove_timeout_nodes': 'true' if remove_timeout_nodes else 'false',
+        'log_max_mb': str(log_max_mb),
     })
     cp['quake'].update({
         'api_key': api_key,

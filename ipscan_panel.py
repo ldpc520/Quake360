@@ -24,7 +24,7 @@ import urllib.request
 import asyncio
 import threading
 import logging
-from logging.handlers import RotatingFileHandler
+from log_handler import TrimmingFileHandler, apply_log_limit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import ssl
@@ -58,7 +58,14 @@ SCAN_INTERVAL = int(os.environ.get('SCAN_INTERVAL', 15 * 60))  # 秒，可通过
 
 # 日志配置
 SCANNER_LOG_FILE = os.path.join(DATA_DIR, 'scanner.log')
-LOG_MAX_BYTES = 2 * 1024 * 1024  # 2MB
+# 日志大小上限走主配置 general.log_max_mb（默认 10MB，与运行日志共用同一设置）：
+# 达到上限自动删除旧日志、保留最新一半，见 log_handler.TrimmingFileHandler
+def _scanner_log_max_bytes():
+    try:
+        from config_manager import get_log_max_mb
+        return get_log_max_mb() * 1024 * 1024
+    except Exception:
+        return 10 * 1024 * 1024
 
 # 组播 ID 目录
 M3U_DIR = os.path.join(DATA_DIR, '组播ID')
@@ -76,16 +83,21 @@ def _read_cfg():
 _local_config_lock = threading.Lock()
 
 # 统一日志器：与 scanner.py 共用 'scanner' logger，落盘 data/ipscan/scanner.log
+# 大小上限 general.log_max_mb（默认 10MB），超限自动删旧保留最新一半
 logger = logging.getLogger("scanner")
-if not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
-    try:
-        _fh = RotatingFileHandler(SCANNER_LOG_FILE, maxBytes=LOG_MAX_BYTES,
-                                  backupCount=1, encoding='utf-8')
-        _fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
-        logger.addHandler(_fh)
-    except OSError:
-        pass  # 日志文件不可写时不阻断主应用启动
-    logger.setLevel(logging.INFO)
+apply_log_limit(
+    logger, SCANNER_LOG_FILE, _scanner_log_max_bytes(),
+    logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+logger.setLevel(logging.INFO)
+
+
+def apply_scanner_log_limit(max_bytes=None):
+    """配置保存后立即应用扫描日志上限（无需重启，已超限马上清理）。"""
+    if max_bytes is None:
+        max_bytes = _scanner_log_max_bytes()
+    apply_log_limit(
+        logging.getLogger("scanner"), SCANNER_LOG_FILE, max_bytes,
+        logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
 
 
 # ── 解析 config.ini ──
@@ -1434,11 +1446,6 @@ DASHBOARD_HTML = r'''
     </div>
   </div>
 
-  <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:24px">
-    <a href="/panel" style="padding:10px 22px;border-radius:10px;background:#fff;border:1px solid var(--accent);color:var(--accent);text-decoration:none;font-size:14px;font-weight:600">➡️ 进入节点面板</a>
-    <a href="/logs?tab=scan" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">📋 查看扫描日志</a>
-    <a href="/config?tab=general" style="padding:10px 22px;border-radius:10px;border:1px solid var(--border);color:var(--dim);text-decoration:none;font-size:14px">⚙️ 通用设置</a>
-  </div>
 </div>
 <style>
 .stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px 20px}
@@ -1611,7 +1618,8 @@ border-radius:10px;padding:12px 14px;margin-bottom:8px}
 .task-btns{display:flex;gap:6px;flex-shrink:0}
 .tbtn{font-size:12px;padding:5px 12px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;transition:.15s}
 .tbtn:hover{border-color:var(--accent);color:var(--accent)}
-.tbtn.del:hover{border-color:var(--danger);color:var(--danger)}
+.tbtn.del{background:#fff;border-color:var(--danger);color:var(--danger)}
+.tbtn.del:hover{background:var(--danger);border-color:var(--danger);color:#fff}
 .empty{padding:24px;text-align:center;color:var(--dim);font-size:13px;background:var(--bg);border:1px dashed var(--border);border-radius:10px}
 .filter-sel{padding:7px 12px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;outline:none;cursor:pointer;margin-bottom:0;transition:border-color .2s}
 .filter-sel:focus{border-color:var(--accent)}
@@ -1917,7 +1925,8 @@ LOG_HTML = r'''
 .scan-log-page .top a,.top button{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid var(--border);background:transparent;color:var(--dim);cursor:pointer;text-decoration:none;transition:.15s;white-space:nowrap}
 .scan-log-page .top a:hover,.top button:hover{border-color:var(--accent);color:var(--accent)}
 .scan-log-page .top .refresh:hover{border-color:var(--ok);color:var(--ok)}
-.scan-log-page .top .clear-log:hover{border-color:var(--err);color:var(--err)}
+.scan-log-page .top .clear-log{background:#fff;border-color:var(--err);color:var(--err)}
+.scan-log-page .top .clear-log:hover{background:var(--err);border-color:var(--err);color:#fff}
 .scan-log-page .top .scan-now{font-size:12px;padding:6px 16px;border-radius:6px;border:1px solid rgba(32,165,58,.4);background:rgba(32,165,58,.08);color:var(--ok);cursor:pointer;transition:.15s;white-space:nowrap;font-weight:600}
 .scan-log-page .top .scan-now:hover{border-color:var(--ok);background:rgba(32,165,58,.15);color:#fff}
 .scan-log-page .top .scan-now:disabled{opacity:.5;cursor:not-allowed}
@@ -2483,13 +2492,7 @@ def _run_scanner_loop():
 
     scanner_logger = logging.getLogger("scanner")
     scanner_logger.setLevel(logging.INFO)
-    if not scanner_logger.handlers:
-        fh = RotatingFileHandler(
-            SCANNER_LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=1,
-            encoding='utf-8'
-        )
-        fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
-        scanner_logger.addHandler(fh)
+    apply_scanner_log_limit()
 
     from scanner import main_loop as scanner_main_loop
 
@@ -2985,6 +2988,8 @@ TOOLS_HTML = r'''
 .btn-copy{padding:4px 10px;border-radius:7px;border:1px solid var(--border);
   background:transparent;color:var(--dim);cursor:pointer;font-size:11.5px;transition:all .15s}
 .btn-copy:hover{border-color:var(--accent);color:var(--accent)}
+.btn-copy.del{background:#fff;border-color:#e74c3c;color:#e74c3c}
+.btn-copy.del:hover{background:#e74c3c;border-color:#e74c3c;color:#fff}
 
 /* Toast */
 #toastBox{position:fixed;top:20px;right:20px;z-index:9999;pointer-events:none}
@@ -3281,7 +3286,7 @@ function loadM3uFiles() {
       var mt = new Date(f.mtime*1000).toLocaleString();
       html += '<tr><td style="font-weight:600">'+esc(f.name)+'</td><td>'+f.lines+'</td><td>'+sz+'</td><td style="color:var(--dim)">'+esc(mt)+'</td><td>';
       html += '<button class="btn-copy" data-name="'+safe+'" onclick="editM3u(this.dataset.name)">✏️ 编辑</button> ';
-      html += '<button class="btn-copy" data-name="'+safe+'" onclick="deleteM3u(this.dataset.name)">🗑️ 删除</button>';
+      html += '<button class="btn-copy del" data-name="'+safe+'" onclick="deleteM3u(this.dataset.name)">🗑️ 删除</button>';
       html += '</td></tr>';
     });
     html += '</tbody></table></div>';
