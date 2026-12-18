@@ -1270,7 +1270,7 @@ def hotel_group_lines(group, host):
 
     频道表来自已选酒店（无已选先自动选/取组内第一家）的已采集明细，
     默认用已有状态（优先 valid 频道，全失效则展示全部明细），
-    导出前不逐条实测。地址走代理 /hls/酒店组-xxxx/<原路径>，
+    导出前不逐条实测。地址走无分组短地址 /hls/<原路径>（按频道路径反查指纹组），
     已选酒店切换后播放器地址不变、节目不错位。
     """
     auto_select_missing()
@@ -1302,22 +1302,22 @@ def hotel_group_lines(group, host):
         if not name or not path or (name, path) in seen:
             continue
         seen.add((name, path))
-        lines.append((name, f'http://{host}/hls/{group}/{path}'))
+        lines.append((name, f'http://{host}/hls/{path}'))
     return lines
 
 
 def group_full_lines(group, host):
     """整套地址行 [(频道名, 代理地址)]，组播与酒店指纹组统一代理地址。
 
-    组播：http://host/udp/<分组>/<组播ID>；酒店：
-    http://host/hls/酒店组-xxxx/<频道路径>。套当前已选节点播放，
-    已选自动切换后地址不变。
+    组播：http://host/udp/<组播ID>；酒店：http://host/hls/<频道路径>。
+    无分组短地址，播放时按组播ID/频道路径反查分组套已选节点，
+    已选自动切换后地址不变；带分组旧地址仍可播。
     """
     group = re.sub(r'\s+', '', str(group or ''))
     if _is_hotel_group(group):
         return hotel_group_lines(group, host)
     group = group_key(group)
-    return [(name, f'http://{host}/udp/{group}/{cid}')
+    return [(name, f'http://{host}/udp/{cid}')
             for name, cid in _read_group_list(group)]
 
 
@@ -1865,43 +1865,280 @@ def api_speedtest_batch():
     return jsonify(ok=True, results=results, **removal)
 
 # ═══════════════════════════════════════════════════════
-#  ★ 核心：流式代理
-#    UDP: /udp/<group>/<channel_id>  (分组名区分相同multicast)
-#    HLS: /hls/<group>/<path>       (分组名区分相同path)
+#  ★ 核心：流式代理（302 到已选节点）
+#    无分组短地址：/udp/<组播ID:端口>、/hls/<频道路径...>
+#      播放时反查分组（组播查本地组播ID列表/网段/任务归属，
+#      酒店查指纹组频道表），套该分组已选节点转发；查不到 404
+#      提示改用带分组地址。
+#    带分组旧地址：/udp/<group>/<channel_id>、/hls/<group>/<path>
+#      完全兼容（旧城市名/单家酒店名仍映射当前分组已选）。
+#    查询串（含酒店鉴权参数）原样透传到上游。
 # ═══════════════════════════════════════════════════════
-@play_bp.route('/udp/<group>/<path:channel_id>')
-def proxy_udp(group, channel_id):
-    """UDP: 根据分组名直接定位节点"""
-    server = get_selected_group('udp', group)
-    if not server:
-        return Response(
-            f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
-            f'background:#f0f2f0;color:#333">'
-            f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] UDP 节点</h2>'
-            f'<p>请先访问 <a style="color:#20a53a" href="/panel">面板</a> 选择节点</p>'
-            f'</body></html>',
-            status=503, content_type='text/html; charset=utf-8')
+_CID_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$')
+# 已知组播网段 -> 分组（本地列表/任务也推不出来时的兜底）
+_KNOWN_MCAST_PREFIX = {'239.77': '广东电信'}
 
-    channel_id = channel_id.lstrip('/')
+
+def _pick_candidate_group(t, candidates):
+    """候选分组 {分组: 健康分或None} 中挑一个：有已选优先，
+    其次已选/候选健康分高，再其次分组在当前节点池里。"""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    selected = get_all_selected(t)
+    health = _db_health_map()
+    udp_nodes, hls_nodes = collect_nodes()
+    pool_groups = {n.get('group') or group_key(n['name'])
+                   for n in (udp_nodes if t == 'udp' else hls_nodes)}
+
+    def _rank(item):
+        group, cand_health = item
+        sel = selected.get(group)
+        h = health.get(sel, cand_health if cand_health is not None else 50)
+        return (bool(sel), h, group in pool_groups)
+
+    return max(candidates.items(), key=_rank)[0]
+
+
+def _local_list_groups():
+    if not os.path.isdir(M3U_DIR):
+        return []
+    return sorted(fn[:-4] for fn in os.listdir(M3U_DIR)
+                  if fn.endswith('.txt'))
+
+
+def resolve_udp_group(channel_id):
+    """无分组组播ID -> 分组名，查不到返回 None。
+
+    顺序：本地组播ID列表（data/ipscan/组播ID/*.txt）精确命中 ->
+    扫描任务/节点/地址库中该组播ID的归属 -> 已知网段推断
+    （本地列表/任务/地址库的 /16 网段唯一对应某分组，或内置
+    239.77->广东电信）。多分组都命中时有已选/健康高者优先。
+    """
+    cid = str(channel_id or '').strip()
+    if not _CID_RE.match(cid):
+        return None
+    # 1) 本地组播ID列表精确命中
+    hits = {}
+    for group in _local_list_groups():
+        if any(c == cid for _, c in _read_group_list(group)):
+            hits[group_key(group)] = None
+    if hits:
+        return _pick_candidate_group('udp', hits)
+    # 2) 扫描任务 / 节点 / 地址库归属（精确组播ID）
+    hits = {}
+    try:
+        for info in parse_config(CONFIG_FILE):
+            if info.get('type', '').lower() == 'udp' \
+                    and info.get('multicast', '').strip() == cid:
+                hits[group_key(info.get('name', ''))] = None
+    except Exception:
+        pass
+    try:
+        udp_nodes, _ = collect_nodes()
+        for n in udp_nodes:
+            if (n.get('multicast') or '').strip() == cid:
+                hits[n.get('group') or group_key(n['name'])] = None
+    except Exception:
+        pass
+    db_rows = []
+    try:
+        import db as _db
+        db_rows = _db.get_all_ips()
+        for r in db_rows:
+            if (r.get('multicast') or '').strip() == cid:
+                g = group_key(f"{r.get('geo') or ''}{r.get('isp') or ''}") \
+                    if r.get('isp') else group_key(r.get('region') or '')
+                if g:
+                    hits[g] = None
+    except Exception:
+        pass
+    if hits:
+        return _pick_candidate_group('udp', hits)
+    # 3) 已知网段推断：/16 前缀在本地列表/任务/地址库中唯一对应分组
+    prefix = '.'.join(cid.split(':')[0].split('.')[:2])
+    prefix_groups = {}
+    for group in _local_list_groups():
+        for _, c in _read_group_list(group):
+            pre = '.'.join(c.split(':')[0].split('.')[:2])
+            prefix_groups.setdefault(pre, set()).add(group_key(group))
+    try:
+        for info in parse_config(CONFIG_FILE):
+            if info.get('type', '').lower() != 'udp':
+                continue
+            m = (info.get('multicast') or '').strip()
+            if _CID_RE.match(m):
+                pre = '.'.join(m.split(':')[0].split('.')[:2])
+                prefix_groups.setdefault(pre, set()).add(
+                    group_key(info.get('name', '')))
+    except Exception:
+        pass
+    for r in db_rows:
+        m = (r.get('multicast') or '').strip()
+        if _CID_RE.match(m):
+            g = group_key(f"{r.get('geo') or ''}{r.get('isp') or ''}") \
+                if r.get('isp') else group_key(r.get('region') or '')
+            if g:
+                pre = '.'.join(m.split(':')[0].split('.')[:2])
+                prefix_groups.setdefault(pre, set()).add(g)
+    groups = prefix_groups.get(prefix) or set()
+    if len(groups) == 1:
+        return next(iter(groups))
+    if prefix in _KNOWN_MCAST_PREFIX:
+        return _KNOWN_MCAST_PREFIX[prefix]
+    return None
+
+
+def resolve_hotel_group(channel_path):
+    """无分组酒店频道路径 -> 酒店指纹组名，匹配不到返回 None。
+
+    按频道路径匹配各指纹组频道表（归一化路径，鉴权等易变参数
+    不参与匹配、原样透传）；多个指纹组都有同路径时优先有已选/
+    健康分高者，并记日志说明歧义。
+    """
+    raw = str(channel_path or '').lstrip('/')
+    if not raw:
+        return None
+    try:
+        import db as _db
+        rows = _db.get_hotel_channel_index()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    target = _db.normalize_channel_path('/' + raw)
+    target_path = target.split('?', 1)[0]
+    for path_only in (False, True):
+        hits = {}
+        for r in rows:
+            norm = _db.normalize_channel_path(r.get('play_url') or '')
+            if (norm.split('?', 1)[0] if path_only else norm) != \
+                    (target_path if path_only else target):
+                continue
+            group = _db.hotel_group_name(r.get('fingerprint'))
+            if not group:
+                continue
+            h = _db.health_score(r)
+            if group not in hits or h > hits[group]:
+                hits[group] = h
+        if hits:
+            group = _pick_candidate_group('hls', hits)
+            if len(hits) > 1:
+                logger.info('[play] 无分组酒店路径 %s 在多个指纹组 %s '
+                            '都有同路径，按已选/健康优先选「%s」',
+                            target_path, sorted(hits), group)
+            return group
+    return None
+
+
+def _known_hls_group(name):
+    """首段是否已知 HLS 分组（指纹组/已选/旧组名/节点分组/任务名），
+    是则按带分组旧地址处理，否则整段当酒店频道路径反查。"""
+    clean = re.sub(r'\s+', '', str(name or ''))
+    if not clean:
+        return False
+    if _is_hotel_group(clean):
+        return True
+    try:
+        for e in _selected_entries('hls'):
+            if clean in (e['group'], e['key']) \
+                    or clean in _legacy_groups_of(e):
+                return True
+        _, hls_nodes = collect_nodes()
+        for n in hls_nodes:
+            if clean in (n.get('group'), re.sub(r'\s+', '', n['name']),
+                         group_key(n['name'])):
+                return True
+        for info in parse_config(CONFIG_FILE):
+            if info.get('type', '').lower() == 'hls':
+                name2 = info.get('name', '')
+                if clean in (re.sub(r'\s+', '', name2), group_key(name2)):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _play_no_selected(t, group):
+    return Response(
+        f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
+        f'background:#f0f2f0;color:#333">'
+        f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] {t.upper()} 节点</h2>'
+        f'<p>请先访问 <a style="color:#20a53a" href="/panel">面板</a> 选择节点</p>'
+        f'</body></html>',
+        status=503, content_type='text/html; charset=utf-8')
+
+
+def _play_not_found(kind, ident, example):
+    return Response(
+        f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
+        f'background:#f0f2f0;color:#333">'
+        f'<h2 style="color:#e74c3c">未找到{kind} [{_html_escape(ident)}] 所属分组</h2>'
+        f'<p>无分组地址反查不到分组，请改用带分组地址，如 '
+        f'<code>{_html_escape(example)}</code></p>'
+        f'</body></html>',
+        status=404, content_type='text/html; charset=utf-8')
+
+
+def _selected_or_auto(t, group):
+    server = get_selected_group(t, group)
+    if not server:
+        auto_select_missing()
+        server = get_selected_group(t, group)
+    return server
+
+
+@play_bp.route('/udp/<path:rest>')
+def proxy_udp(rest):
+    """UDP 播放：/udp/<组播ID:端口> 无分组反查，/udp/<分组>/<组播ID> 旧地址兼容。"""
+    rest = (rest or '').lstrip('/')
+    qs = request.query_string.decode('utf-8', 'ignore')
+    if _CID_RE.match(rest):
+        channel_id = rest
+        group = resolve_udp_group(channel_id)
+        if not group:
+            logger.info('[play] 无分组组播 %s 反查不到分组，404', channel_id)
+            return _play_not_found('组播ID', channel_id,
+                                   f'/udp/<分组>/{channel_id}')
+    elif '/' in rest:
+        group, channel_id = rest.split('/', 1)
+        channel_id = channel_id.lstrip('/')
+    else:
+        return _play_not_found('组播ID', rest, f'/udp/<分组>/{rest}')
+    server = _selected_or_auto('udp', group)
+    if not server:
+        return _play_no_selected('udp', group)
     upstream = f'http://{server}/udp/{channel_id}'
+    if qs:
+        upstream += '?' + qs
     print(f'[{datetime.now().strftime("%H:%M:%S")}] [{group}] UDP 302 -> {upstream}')
     return redirect(upstream, code=302)
 
-@play_bp.route('/hls/<group>/<path:channel_id>')
-def proxy_hls(group, channel_id):
-    """HLS: 根据分组名直接定位节点"""
-    server = get_selected_group('hls', group)
-    if not server:
-        return Response(
-            f'<html><body style="font-family:sans-serif;text-align:center;padding:60px;'
-            f'background:#f0f2f0;color:#333">'
-            f'<h2 style="color:#e74c3c">未选择 [{_html_escape(group)}] HLS 节点</h2>'
-            f'<p>请先访问 <a style="color:#20a53a" href="/panel">面板</a> 选择节点</p>'
-            f'</body></html>',
-            status=503, content_type='text/html; charset=utf-8')
 
-    channel_id = channel_id.lstrip('/')
+@play_bp.route('/hls/<path:rest>')
+def proxy_hls(rest):
+    """HLS 播放：/hls/<频道路径...> 无分组反查指纹组，
+    /hls/<分组>/<频道路径> 旧地址兼容；鉴权参数原样透传。"""
+    rest = (rest or '').lstrip('/')
+    qs = request.query_string.decode('utf-8', 'ignore')
+    first, sep, remainder = rest.partition('/')
+    if sep and remainder and _known_hls_group(first):
+        group, channel_id = first, remainder.lstrip('/')
+    else:
+        channel_id = rest
+        group = resolve_hotel_group(channel_id + (('?' + qs) if qs else ''))
+        if not group:
+            logger.info('[play] 无分组酒店路径 %s 反查不到指纹组，404',
+                        channel_id)
+            return _play_not_found('酒店频道路径', channel_id,
+                                   f'/hls/<酒店组>/{channel_id}')
+    server = _selected_or_auto('hls', group)
+    if not server:
+        return _play_no_selected('hls', group)
     upstream = f'http://{server}/{channel_id}'
+    if qs:
+        upstream += '?' + qs
     print(f'[{datetime.now().strftime("%H:%M:%S")}] [{group}] HLS 302 -> {upstream}')
     return redirect(upstream, code=302)
 
@@ -2642,7 +2879,7 @@ PANEL_HTML = r'''
 
 <p class="tip" style="text-align:center;font-size:12px;color:var(--dim);margin-top:24px;line-height:1.8">
   每个分组独立选择节点 → 复制代理地址 → 粘贴到播放器<br>
-  <code id="url-hint" style="background:var(--card);padding:2px 8px;border-radius:4px;font-size:11px;word-break:break-all">http://{{ host }}/udp/分组名/239.77.0.1:5146  |  http://{{ host }}/hls/分组名/hls/2/index.m3u8</code>
+  <code id="url-hint" style="background:var(--card);padding:2px 8px;border-radius:4px;font-size:11px;word-break:break-all">http://{{ host }}/udp/239.77.0.1:5146  |  http://{{ host }}/hls/hls/2/index.m3u8</code>
 </p>
 </div>
 
@@ -2743,7 +2980,7 @@ function copyUrlForGroup(group){
   var selObj = selFor(ct);
   if (!selObj[group]){ toast('请先选择 ['+group+'] 节点'); return; }
   var nodeId = (info && info.id) ? info.id : (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-  var url = 'http://' + host + '/' + ct + '/' + group.replace(/\s+/g,'') + '/' + nodeId;
+  var url = 'http://' + host + '/' + ct + '/' + nodeId.replace(/^\/+/, '');
   cp(url);
   toast('['+group+'] 代理地址已复制');
 }
@@ -2752,8 +2989,8 @@ function renderAll(){
   renderBars();
   renderList();
   $('url-hint').textContent = ct==='udp' ?
-    'http://' + host + '/udp/分组名/239.77.0.1:5146' :
-    'http://' + host + '/hls/分组名/hls/2/index.m3u8';
+    'http://' + host + '/udp/239.77.0.1:5146' :
+    'http://' + host + '/hls/hls/2/index.m3u8';
 }
 
 function renderBars(){
@@ -2769,7 +3006,7 @@ function renderBars(){
     hasAny = true;
     var info = infoObj[g] || {};
     var nodeId = info.id || (ct==='udp'?'239.77.0.1:5146':'hls/2/index.m3u8');
-    var url = 'http://' + host + '/' + ct + '/' + g.replace(/\s+/g,'') + '/' + nodeId;
+    var url = 'http://' + host + '/' + ct + '/' + nodeId.replace(/^\/+/, '');
     h += '<div class="bar" style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">';
     h += '<div class="bar-top" style="display:flex;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap">';
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';

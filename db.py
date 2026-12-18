@@ -558,6 +558,30 @@ def get_hotel_fingerprint_map():
                 } for r in rows}
 
 
+def get_hotel_channel_index():
+    """全部酒店频道明细 + 所属根记录指纹/健康字段（无分组播放反查用）。
+
+    每条含 channel/play_url/ip/port/fingerprint，以及根记录的
+    speed_ms/live_status/consecutive_fails/status（算健康分选组）。
+    无指纹的酒店不进索引（无法归指纹组）。"""
+    with _lock, _conn() as conn:
+        try:
+            rows = conn.execute(
+                """SELECT ch.channel, ch.play_url, ch.ip, ch.port,
+                          root.fingerprint, root.speed_ms, root.live_status,
+                          root.consecutive_fails, root.status
+                   FROM ips AS ch
+                   JOIN ips AS root
+                     ON root.ip = ch.ip AND root.port = ch.port
+                    AND root.type = '酒店' AND root.channel IS NULL
+                   WHERE ch.type = '酒店' AND ch.channel IS NOT NULL
+                     AND root.fingerprint IS NOT NULL
+                     AND root.fingerprint != ''""").fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+
 def set_hotel_fingerprint(ip, port, fingerprint, channel_count, source_name=None):
     """更新酒店根记录指纹/频道数（采集与验证刷新时调用）。返回旧指纹。"""
     with _lock, _conn() as conn:
