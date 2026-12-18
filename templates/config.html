@@ -73,7 +73,7 @@
             <input type="checkbox" name="auto_pipeline" value="1" {% if settings.auto_pipeline %}checked{% endif %}>
             <b>启用</b>
           </span>
-          <small>自动/手动采集后依次自动验证、断流检测、清理卡顿/断流，并把速度最快的前 10 个自动加入扫描任务；关闭则只采集。</small>
+          <small>自动/手动采集后依次自动验证、断流检测、清理卡顿/断流，清理卡顿/断流连带禁用对应扫描任务，并按分组（组播省份+运营商/酒店指纹组）把每组最快稳定不卡顿的 5 个自动加入扫描任务（已存在不占名额）；关闭则只采集。</small>
         </label>
 
         <label class="field checkbox-field">
@@ -103,12 +103,12 @@
           <small>默认 3 次；刚导入还没扫过的任务不会被禁用。</small>
         </label>
         <label class="field checkbox-field">
-          <span>测速超时节点移除</span>
+          <span>失效/卡顿节点移除</span>
           <span class="switch-line">
             <input type="checkbox" name="remove_timeout_nodes" value="1" {% if settings.remove_timeout_nodes %}checked{% endif %}>
             <b>启用</b>
           </span>
-          <small>节点面板测速复测仍超时的节点自动移除，并禁用对应扫描任务（保留任务可在「扫描任务」TAB 重新启用）；已选节点被移除会自动切同组可用节点。</small>
+          <small>节点面板测速复测仍超时、或拉流复测确认卡顿/断流的节点自动移除，并禁用对应扫描任务（保留任务可在「扫描任务」TAB 重新启用）；已选节点被移除会自动切同组可用节点。</small>
         </label>
         <label class="field">
           <span>日志大小上限（MB）</span>

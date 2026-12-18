@@ -743,12 +743,62 @@ def _db_health_map():
         return {}
 
 
+def _default_measure_fn():
+    """持续拉流判定（窗口封顶 10 秒、并发 5），自动切换/面板卡顿复核共用。"""
+    from config_manager import load_config, get_general_int
+    from validator import run_measure
+    cp = load_config()
+    timeout = get_general_int(cp, 'validate_timeout', 8, 1, 120)
+    window = min(get_general_int(cp, 'measure_seconds', 30, 1, 600), 10)
+    slow = get_general_int(cp, 'slow_kbps', 800, 100, 20000)
+    stall = get_general_int(cp, 'stall_seconds', 3, 1, 30)
+    def measure_fn(urls):
+        return run_measure(urls, timeout=timeout, window=window,
+                           slow_kbps=slow, concurrency=5,
+                           stall_seconds=stall)
+    return measure_fn
+
+
+def _measure_confirmed(measure_fn, urls):
+    """拉流判定 + 判坏复测确认：slow/broken 的再测一次，复测恢复
+    valid 的按 valid 算，防单次抖动误杀/误切换；复测异常不确认
+    判坏（按 valid 保留节点）。"""
+    results = list(measure_fn(urls))
+    bad_idx = [i for i, r in enumerate(results)
+               if r.get('status') in ('slow', 'broken')]
+    if not bad_idx:
+        return results
+    try:
+        retry = measure_fn([urls[i] for i in bad_idx])
+    except Exception as e:
+        logger.warning('[failover] 判坏复测异常，本轮不确认判坏: %s', e)
+        for i in bad_idx:
+            results[i] = {**results[i], 'status': 'valid'}
+        return results
+    for i, r in zip(bad_idx, retry):
+        results[i] = r
+    return results
+
+
+def _remove_bad_measured(pairs, latency_map=None):
+    """把复测确认 slow/broken 的节点移除并禁用对应扫描任务
+    （remove_timeout_nodes 开关关时不动）。pairs=[(node, result)]。"""
+    bad = [(n, r) for n, r in pairs if r.get('status') in ('slow', 'broken')]
+    if not bad or not _remove_timeout_enabled():
+        return {}
+    reasons = {n['ip_port']: r['status'] for n, r in bad}
+    return remove_nodes(set(reasons), latency_map or {}, reasons=reasons)
+
+
 def check_selected_nodes(measure_fn=None):
-    """检测各分组已选节点，挂了/卡顿切到同组最快可用备用。
+    """检测各分组已选节点，挂了/卡顿切到同组最快可用备用，并把
+    复测确认卡顿/断流的节点直接移除、禁用对应扫描任务（与超时
+    移除一致，remove_timeout_nodes 开关控制；无可用备用时移除后
+    清除已选，不再保留卡顿节点）。
 
     measure_fn(urls) -> [{'status','speed_ms',...}]，默认用 validator
-    持续拉流判定（含复测）；测试可注入假测速。返回切换记录列表。
-    轻量：并发 5；扫描/流水线忙时跳过本轮，避免抢带宽误判。
+    持续拉流判定，判坏再复测一次确认；测试可注入假测速。
+    返回切换记录列表。轻量：并发 5；扫描/流水线忙时跳过本轮。
     """
     if not _failover_lock.acquire(blocking=False):
         return []
@@ -764,17 +814,7 @@ def check_selected_nodes(measure_fn=None):
         except Exception:
             pass
         if measure_fn is None:
-            from config_manager import load_config, get_general_int
-            from validator import run_measure
-            cp = load_config()
-            timeout = get_general_int(cp, 'validate_timeout', 8, 1, 120)
-            window = min(get_general_int(cp, 'measure_seconds', 30, 1, 600), 10)
-            slow = get_general_int(cp, 'slow_kbps', 800, 100, 20000)
-            stall = get_general_int(cp, 'stall_seconds', 3, 1, 30)
-            def measure_fn(urls):
-                return run_measure(urls, timeout=timeout, window=window,
-                                   slow_kbps=slow, concurrency=5,
-                                   stall_seconds=stall)
+            measure_fn = _default_measure_fn()
         # 无已选分组先自动选：用持续拉流判定选 valid 中健康分高/延迟低的
         udp_nodes, hls_nodes = collect_nodes()
         health = _db_health_map()
@@ -788,10 +828,12 @@ def check_selected_nodes(measure_fn=None):
                 if not members:
                     continue
                 try:
-                    results = measure_fn([_node_play_url(t, n) for n in members])
+                    results = _measure_confirmed(
+                        measure_fn, [_node_play_url(t, n) for n in members])
                 except Exception as e:
                     logger.warning('[auto-select] %s %s 检测异常: %s', t, group, e)
                     continue
+                _remove_bad_measured(list(zip(members, results)))
                 candidates = [(n, r) for n, r in zip(members, results)
                               if r.get('status') == 'valid']
                 if not candidates:
@@ -819,27 +861,37 @@ def check_selected_nodes(measure_fn=None):
                            'multicast': node_id if t == 'udp' else '',
                            'path': node_id if t == 'hls' else ''}
                 try:
-                    res = measure_fn([_node_play_url(t, cur)])[0]
+                    res = _measure_confirmed(
+                        measure_fn, [_node_play_url(t, cur)])[0]
                 except Exception as e:
                     logger.warning('[failover] %s %s 检测异常: %s', t, group, e)
                     continue
                 if res.get('status') == 'valid':
                     continue
                 backups = [n for n in group_nodes if n['ip_port'] != ip_port]
-                if not backups:
-                    logger.warning('[failover] %s分组「%s」已选节点 %s %s，无可用备用，保持原选中',
-                                   t, group, ip_port, res.get('status'))
-                    continue
-                try:
-                    results = measure_fn([_node_play_url(t, n) for n in backups])
-                except Exception as e:
-                    logger.warning('[failover] %s %s 备用检测异常: %s', t, group, e)
-                    continue
+                results = []
+                if backups:
+                    try:
+                        results = _measure_confirmed(
+                            measure_fn,
+                            [_node_play_url(t, n) for n in backups])
+                    except Exception as e:
+                        logger.warning('[failover] %s %s 备用检测异常: %s', t, group, e)
+                        continue
+                    # 备用里复测确认卡顿/断流的同样直接移除+禁用任务
+                    _remove_bad_measured(list(zip(backups, results)))
                 candidates = [(n, r) for n, r in zip(backups, results)
                               if r.get('status') == 'valid']
                 if not candidates:
-                    logger.warning('[failover] %s分组「%s」已选节点 %s %s，备用均不可用，保持原选中',
-                                   t, group, ip_port, res.get('status'))
+                    if _remove_timeout_enabled():
+                        # 卡顿/断流直接移除（含扫描任务），无可用备用清除已选
+                        _remove_bad_measured([(cur, res)])
+                        logger.warning('[failover] %s分组「%s」已选节点 %s %s，'
+                                       '已移除并禁用扫描任务，无可用备用',
+                                       t, group, ip_port, res.get('status'))
+                    else:
+                        logger.warning('[failover] %s分组「%s」已选节点 %s %s，无可用备用，保持原选中',
+                                       t, group, ip_port, res.get('status'))
                     continue
                 # 综合健康分（历史）+ 本次延迟选最优
                 candidates.sort(key=lambda nr: (
@@ -860,6 +912,8 @@ def check_selected_nodes(measure_fn=None):
                 logger.warning('[failover] %s分组「%s」已选节点 %s %s，自动切换到 %s（%sms）',
                                t, group, ip_port, res.get('status'),
                                best['ip_port'], best_res.get('speed_ms'))
+                # 原已选复测确认卡顿/断流：切换后直接移除并禁用扫描任务
+                _remove_bad_measured([(cur, res)])
         return switches
     finally:
         _failover_lock.release()
@@ -906,61 +960,92 @@ def _clear_selected(t, group):
                 pass
 
 
-def remove_timeout_nodes(timed_out, latency_map=None):
-    """移除复测仍超时的节点：删节点结果文件、禁用对应扫描任务。
+_REASON_CN = {'timeout': '超时', 'slow': '卡顿', 'broken': '断流'}
 
-    timed_out: ip_port 集合；latency_map: 本次测速 {ip_port: latency}，
+
+def remove_nodes(ip_ports, latency_map=None, reason='timeout', reasons=None):
+    """移除失效/卡顿节点：删节点结果文件、禁用对应扫描任务。
+
+    ip_ports: ip_port 集合；latency_map: 本次测速 {ip_port: latency}，
     已选节点被移除时据此切同组最快可用节点，无可用则清除已选。
-    只动与超时节点对应的任务，正常任务不碰。返回
-    {'removed':[...], 'switched':[...], 'cleared':[...]}。
+    reason/reasons: 移除原因（timeout/slow/broken，reasons 为
+    {ip_port: 原因} 逐个指定）。扫描任务按节点 task_id 或任务种子
+    ip/base_ip:port 匹配禁用（保留任务，可重新启用）；地址列表里
+    有、节点池里还没有的卡顿地址同样能禁用其扫描任务。
+    返回 {'removed':[...], 'switched':[...], 'cleared':[...]}。
     """
     latency_map = latency_map or {}
-    timed_out = set(timed_out or [])
+    reasons = reasons or {}
+    targets_set = set(ip_ports or [])
     result = {'removed': [], 'switched': [], 'cleared': []}
-    if not timed_out:
+    if not targets_set:
         return result
     udp_nodes, hls_nodes = collect_nodes()
     all_nodes = udp_nodes + hls_nodes
-    targets = [n for n in all_nodes if n['ip_port'] in timed_out]
-    if not targets:
-        return result
-
-    # 1) 禁用对应扫描任务（保留任务，可在扫描任务页重新启用）
+    targets = [n for n in all_nodes if n['ip_port'] in targets_set]
     target_task_ids = {str(n.get('task_id')) for n in targets}
+
+    # 1) 禁用对应扫描任务（节点 task_id 或种子地址命中，保留可重新启用）
+    disabled_tasks = []  # [(idx, fields)] 本次实际禁用的任务
     try:
         tasks = load_tasks()
         changed = False
         for idx, fields in tasks:
-            if str(idx) in target_task_ids and str(fields.get('enabled', '')).lower() == 'yes':
-                fields['enabled'] = 'no'
-                changed = True
+            seed = f"{fields.get('ip') or fields.get('base_ip', '')}:{fields.get('port', '')}"
+            if str(idx) in target_task_ids or seed in targets_set:
+                if str(fields.get('enabled', '')).lower() == 'yes':
+                    fields['enabled'] = 'no'
+                    changed = True
+                    disabled_tasks.append((idx, fields))
+                elif seed in targets_set and str(idx) not in target_task_ids:
+                    disabled_tasks.append((idx, fields))  # 已禁用也记一笔
         if changed:
             save_tasks_to_config(tasks)
     except Exception as e:
-        logger.warning('[timeout-remove] 禁用扫描任务失败: %s', e)
+        logger.warning('[node-remove] 禁用扫描任务失败: %s', e)
 
     # 2) 删除节点结果文件（内容仍是该 ip_port 才删，防与扫描并发误删新结果）
+    seen_ip = set()
     for n in targets:
         f = os.path.join(DATA_DIR, f"{n['type']}_ip_{n.get('task_id')}.txt")
         try:
             if os.path.exists(f) and open(f, encoding='utf-8').read().strip() == n['ip_port']:
                 os.remove(f)
         except OSError as e:
-            logger.warning('[timeout-remove] 删除节点文件失败 %s: %s', f, e)
+            logger.warning('[node-remove] 删除节点文件失败 %s: %s', f, e)
+        r = reasons.get(n['ip_port'], reason)
         result['removed'].append({
             'type': n['type'], 'group': n.get('group') or group_key(n['name']),
-            'name': n['name'],
+            'name': n['name'], 'reason': r,
             'ip_port': n['ip_port'], 'task_id': n.get('task_id')})
-        logger.warning('[timeout-remove] 节点 %s（%s分组「%s」）测速复测仍超时，'
+        seen_ip.add(n['ip_port'])
+        logger.warning('[%s-remove] 节点 %s（%s分组「%s」）%s，'
                        '已移除并禁用扫描任务 Task%s',
-                       n['ip_port'], n['type'], n['name'], n.get('task_id'))
+                       r, n['ip_port'], n['type'], n['name'],
+                       _REASON_CN.get(r, r), n.get('task_id'))
+    # 节点池里没有、但扫描任务种子命中的（如地址列表卡顿地址）也记移除
+    for idx, fields in disabled_tasks:
+        seed = f"{fields.get('ip') or fields.get('base_ip', '')}:{fields.get('port', '')}"
+        if seed in seen_ip or seed not in targets_set:
+            continue
+        seen_ip.add(seed)
+        r = reasons.get(seed, reason)
+        result['removed'].append({
+            'type': fields.get('type', ''), 'group': group_key(fields.get('name', '')),
+            'name': fields.get('name', ''), 'reason': r,
+            'ip_port': seed, 'task_id': idx})
+        logger.warning('[%s-remove] 地址 %s（分组「%s」）%s，'
+                       '已禁用扫描任务 Task%s',
+                       r, seed, fields.get('name', ''),
+                       _REASON_CN.get(r, r), idx)
 
     # 3) 已选节点被移除：切同组最快可用（本次测速有效），无可用清除已选
-    removed_set = {r['ip_port'] for r in result['removed']}
+    removed_set = {r['ip_port'] for r in result['removed']} | targets_set
     for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
         for group, ip_port in get_all_selected(t).items():
             if ip_port not in removed_set:
                 continue
+            r = reasons.get(ip_port, reason)
             candidates = [n for n in nodes
                           if (n.get('group') or group_key(n['name'])) == group
                           and n['ip_port'] not in removed_set
@@ -973,18 +1058,25 @@ def remove_timeout_nodes(timed_out, latency_map=None):
                 _write_selected(t, group, best['ip_port'], node_id)
                 entry = {'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                          'type': t, 'group': group, 'from': ip_port,
-                         'to': best['ip_port'], 'reason': 'timeout',
+                         'to': best['ip_port'], 'reason': r,
                          'speed_ms': latency_map[best['ip_port']]}
                 _record_switch(entry)
                 result['switched'].append({**entry, 'id': node_id})
-                logger.warning('[timeout-remove] %s分组「%s」已选节点 %s 超时移除，'
-                               '自动切换到 %s', t, group, ip_port, best['ip_port'])
+                logger.warning('[%s-remove] %s分组「%s」已选节点 %s %s移除，'
+                               '自动切换到 %s', r, t, group, ip_port,
+                               _REASON_CN.get(r, r), best['ip_port'])
             else:
                 _clear_selected(t, group)
                 result['cleared'].append({'type': t, 'group': group, 'from': ip_port})
-                logger.warning('[timeout-remove] %s分组「%s」已选节点 %s 超时移除，'
-                               '同组无可用节点，已清除已选', t, group, ip_port)
+                logger.warning('[%s-remove] %s分组「%s」已选节点 %s %s移除，'
+                               '同组无可用节点，已清除已选', r, t, group,
+                               ip_port, _REASON_CN.get(r, r))
     return result
+
+
+def remove_timeout_nodes(timed_out, latency_map=None):
+    """移除复测仍超时的节点（remove_nodes 的超时口径包装）。"""
+    return remove_nodes(timed_out, latency_map, reason='timeout')
 
 # ═══════════════════════════════════════════════════════
 #  自动选择节点（无已选时自动选最快可用，面板不再有「清除」）
@@ -1464,6 +1556,17 @@ def panel():
     hls_groups = get_groups(hls_nodes)
     sel_udp = get_all_selected('udp')
     sel_hls = get_all_selected('hls')
+    # 已选置顶：每分组已选节点排最前，其余按健康分排序（前端测速后
+    # 再按延迟细排，见 renderList 的 sortNodes）
+    health = _db_health_map()
+    for nodes, sel in ((udp_nodes, sel_udp), (hls_nodes, sel_hls)):
+        for n in nodes:
+            n['health'] = health.get(n['ip_port'], 50)
+        group_order = {g: i for i, g in enumerate(get_groups(nodes))}
+        nodes.sort(key=lambda n: (
+            group_order.get(n.get('group') or group_key(n['name']), 999),
+            0 if sel.get(n.get('group') or group_key(n['name'])) == n['ip_port'] else 1,
+            -n['health'], n['name'], n['ip_port']))
     sel_info_udp = get_all_selected_info('udp')
     sel_info_hls = get_all_selected_info('hls')
     # 酒店指纹组展示信息：组名 -> 几家酒店/频道数（组名本身保持稳定）
@@ -1781,6 +1884,62 @@ def api_select():
                    f, ensure_ascii=False)
     return jsonify(ok=True, type=t, group=group, ip_port=ip_port, id=node_id)
 
+def _db_live_status_map():
+    """ip:port -> 地址库直播状态（多条取最差：broken>slow>valid）。"""
+    rank = {'broken': 3, 'slow': 2, 'valid': 1}
+    m = {}
+    try:
+        from db import get_all_ips
+        for r in get_all_ips():
+            st = r.get('live_status') or ''
+            if st not in rank:
+                continue
+            key = f"{r['ip']}:{r['port']}"
+            if rank[st] > rank.get(m.get(key, ''), 0):
+                m[key] = st
+    except Exception:
+        pass
+    return m
+
+
+def _merge_removal(a, b):
+    out = {'removed': [], 'switched': [], 'cleared': []}
+    for src in (a or {}, b or {}):
+        for k in out:
+            out[k].extend(src.get(k) or [])
+    return out
+
+
+def _remove_slow_suspects(ip_ports, latency_map=None, measure_fn=None):
+    """面板测速时复核地址库标记卡顿/断流的节点：持续拉流复测确认
+    仍 slow/broken 的直接移除并禁用扫描任务（TCP 延迟测不出卡顿，
+    只复核已标记的，不拖慢正常测速）。"""
+    if not _remove_timeout_enabled():
+        return {}
+    status_map = _db_live_status_map()
+    suspects = [x for x in ip_ports
+                if status_map.get(x) in ('slow', 'broken')]
+    if not suspects:
+        return {}
+    udp_nodes, hls_nodes = collect_nodes()
+    by_ip = {}
+    for t, nodes in (('udp', udp_nodes), ('hls', hls_nodes)):
+        for n in nodes:
+            by_ip.setdefault(n['ip_port'], (t, n))
+    pairs = [(by_ip[x][1], by_ip[x][0]) for x in suspects if x in by_ip]
+    if not pairs:
+        return {}
+    measure = measure_fn or _default_measure_fn()
+    try:
+        results = _measure_confirmed(
+            measure, [_node_play_url(t, n) for n, t in pairs])
+    except Exception as e:
+        logger.warning('[slow-remove] 卡顿复核异常，本轮不移除: %s', e)
+        return {}
+    return _remove_bad_measured(
+        [(n, r) for (n, _t), r in zip(pairs, results)], latency_map)
+
+
 # ── API: 节点测速（单个） ──
 @bp.route('/api/speedtest')
 def api_speedtest():
@@ -1801,6 +1960,13 @@ def api_speedtest():
         removed = remove_timeout_nodes({ip_port}, {}) if _remove_timeout_enabled() else {}
         removed['auto_selected'] = auto_select_missing(force=True)
         return jsonify(ok=True, ip_port=ip_port, latency=-1, text='超时', **removed)
+    # TCP 通但地址库标记卡顿/断流：拉流复测确认仍卡顿直接移除+禁用任务
+    removed = _remove_slow_suspects([ip_port], {ip_port: latency})
+    if removed.get('removed'):
+        removed['auto_selected'] = auto_select_missing(force=True)
+        reason = removed['removed'][0].get('reason', 'slow')
+        return jsonify(ok=True, ip_port=ip_port, latency=-1,
+                       text=_REASON_CN.get(reason, '卡顿') + '已移除', **removed)
     return jsonify(ok=True, ip_port=ip_port, latency=latency, text=f'{latency}ms')
 
 # ── API: 批量并发测速 ──
@@ -1857,9 +2023,12 @@ def api_speedtest_batch():
     results = [results_map.get(ip, {'ip_port': ip, 'latency': -1, 'text': '超时'}) for ip in ip_ports]
     removal = {}
     still_out = {r['ip_port'] for r in results if r['latency'] < 0}
+    latency_map = {r['ip_port']: r['latency'] for r in results}
     if still_out and _remove_timeout_enabled():
-        latency_map = {r['ip_port']: r['latency'] for r in results}
         removal = remove_timeout_nodes(still_out, latency_map)
+    # TCP 通但地址库标记卡顿/断流的，拉流复测确认仍卡顿直接移除+禁用任务
+    alive = [r['ip_port'] for r in results if r['latency'] >= 0]
+    removal = _merge_removal(removal, _remove_slow_suspects(alive, latency_map))
     # 无已选分组自动选最快可用（失效移除后不留无已选）
     removal['auto_selected'] = auto_select_missing(force=True)
     return jsonify(ok=True, results=results, **removal)
@@ -3086,8 +3255,28 @@ function latencyHtml(ipPort){
   return '<span class="latency '+cls+'" style="font-size:12px;font-weight:600;padding:4px 10px;border-radius:12px;flex-shrink:0;min-width:52px;text-align:center;background:'+bg+';color:'+col+'">'+cached.text+'</span>';
 }
 
+function sortNodes(ns){
+  /* 已选置顶：按分组聚拢，每分组已选节点最前，其余测速延迟升序、
+     未测速按健康分降序 */
+  var selObj = selFor(ct);
+  var groups = groupsFor(ct);
+  return ns.slice().sort(function(a, b){
+    var ga = a.group || a.name, gb = b.group || b.name;
+    var ia = groups.indexOf(ga), ib = groups.indexOf(gb);
+    if (ia !== ib) return ia - ib;
+    var sa = selObj[ga] === a.ip_port ? 0 : 1;
+    var sb = selObj[gb] === b.ip_port ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    var ca = speedCache[a.ip_port], cb = speedCache[b.ip_port];
+    var la = (ca && !ca.testing && ca.latency >= 0) ? ca.latency : Infinity;
+    var lb = (cb && !cb.testing && cb.latency >= 0) ? cb.latency : Infinity;
+    if (la !== lb) return la - lb;
+    return (b.health || 50) - (a.health || 50);
+  });
+}
+
 function renderList(){
-  var ns = getFilteredNodes();
+  var ns = sortNodes(getFilteredNodes());
   var selObj = selFor(ct);
   var h = '';
   if (!ns.length){
@@ -3148,7 +3337,7 @@ function speedTestAll(){
     hint.textContent = '全部完成，最快 ' + getFastest() + ' | 点击可重新测速';
     buildSubTabs();
     renderAll();
-    toast(removedCount ? ('测速完成，已移除 ' + removedCount + ' 个超时节点') : ('测速完成 (' + ns.length + ' 个节点)'));
+    toast(removedCount ? ('测速完成，已移除 ' + removedCount + ' 个超时/卡顿节点') : ('测速完成 (' + ns.length + ' 个节点)'));
     /* ★ 自动切换（UDP/HLS 通用）：若已选节点测速失败,自动切到同分组最快有效节点 */
     autoSelectFailed(ct);
   })

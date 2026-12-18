@@ -32,7 +32,7 @@ from db import (
     init_db, add_or_update_ip, update_validation, delete_ip,
     get_all_ips, log_daily, update_live_status, delete_live_bad,
     delete_hotel_roots_without_channels, get_hotel_channels, get_ips_export_valid,
-    get_stream_check_ips, health_score, channel_fingerprint,
+    get_stream_check_ips, health_score, channel_fingerprint, get_live_bad_ips,
     set_hotel_fingerprint, replace_hotel_channels, hotel_group_name,
     get_hotel_root, mark_hotel_unverified,
 )
@@ -558,9 +558,25 @@ def _run_stream_check():
 
 
 def _run_cleanup():
-    """清理：批量删除当前有效地址中的卡顿与断流（不影响每日失效删除逻辑）。"""
+    """清理：批量删除当前有效地址中的卡顿与断流，并连带移除对应
+    节点、禁用对应扫描任务（与面板超时移除一致口径，保留任务可
+    重新启用；已选被移除自动切同组可用/无可用清除）。"""
     init_db()
+    bad = get_live_bad_ips()
     n = delete_live_bad()
+    if bad:
+        try:
+            import ipscan_panel
+            reasons = {f"{r['ip']}:{r['port']}": r.get('live_status') or 'slow'
+                       for r in bad}
+            removal = ipscan_panel.remove_nodes(
+                set(reasons), {}, reasons=reasons)
+            logger.warning(
+                f'[cleanup] 卡顿/断流连带移除节点 {len(removal["removed"])} 个、'
+                f'禁用对应扫描任务（自动切换 {len(removal["switched"])} 个、'
+                f'清除已选 {len(removal["cleared"])} 个）')
+        except Exception as e:
+            logger.exception(f'[cleanup] 连带禁用扫描任务失败: {e}')
     archive_snapshot()
     logger.warning(f'[cleanup] 删除 {n} 条卡顿/断流地址')
     return n
@@ -581,51 +597,92 @@ def _auto_pipeline_enabled():
     )
 
 
-def _import_top_fastest(limit=10):
-    """清理后取有效地址中延迟最快的前 limit 条导入扫描任务。
+def _pipeline_group(row):
+    """流水线导入分组：组播按省份+运营商，酒店按频道表指纹组
+    （无指纹的酒店按归属地+运营商/来源名，不与其它酒店乱合并）。"""
+    import ipscan_panel
+    if row.get('type') == '酒店' and row.get('fingerprint'):
+        return hotel_group_name(row['fingerprint'])
+    name = ''.join(x for x in [row.get('geo') or row.get('region') or '',
+                                row.get('isp') or ''] if x)
+    name = ''.join(name.split())
+    if not name:
+        name = ''.join(str(row.get('source_name') or row.get('region')
+                           or '未分组').split())
+    return ipscan_panel.group_key(name)
 
-    口径：status=valid 且 live_status 为 valid/未检测（与地址列表一致，
-    酒店只算根记录、用其有效频道地址导入）；按健康分降序、延迟升序
-    综合排序（不只看一次延迟）。返回 (新增, 跳过已存在, 失败)。
+
+def _import_top_per_group(per_group=5):
+    """清理后每分组取最快稳定不卡顿的 per_group 个导入扫描任务。
+
+    口径：live_status='valid'（断流检测判正常，未检测/卡顿/断流
+    都不导入）；组播按省份+运营商分组、酒店按指纹组，每组按
+    健康分降序、延迟升序取最优；已在扫描任务中的不占名额，
+    继续往后取凑满 per_group 个新导入（组内有效不足则有多少导
+    多少），新增地区自动拥有 per_group 个，不再被老地区快节点
+    挤掉全局名额。酒店只算根记录、用其有效频道地址导入。
+    返回 (新增, 跳过已存在, 失败)，日志写明每组导入数。
     """
     import ipscan_panel
     rows = [r for r in get_stream_check_ips()
-            if r.get('live_status') in (None, '', 'valid')]
+            if r.get('live_status') == 'valid']
     def _rank_key(r):
         v = r.get('speed_ms')
         return (-health_score(r), 1 if not v else 0, v or 0)
-    rows.sort(key=_rank_key)
+    groups = {}
+    for row in rows:
+        groups.setdefault(_pipeline_group(row), []).append(row)
     imported = skipped = failed = 0
-    for row in rows[:limit]:
-        play_url = row['play_url']
-        if row.get('type') == '酒店' and not row.get('channel'):
-            channels = get_hotel_channels(row['ip'], row['port'], valid_only=True)
-            if not channels:
-                failed += 1
-                logger.warning(f'[pipeline] 酒店 {row["ip"]}:{row["port"]} 无有效频道，跳过导入')
+    for group in sorted(groups):
+        members = sorted(groups[group], key=_rank_key)
+        g_imported = g_skipped = g_failed = 0
+        for row in members:
+            if g_imported >= per_group:
+                break
+            play_url = row['play_url']
+            if row.get('type') == '酒店' and not row.get('channel'):
+                channels = get_hotel_channels(row['ip'], row['port'],
+                                              valid_only=True)
+                if not channels:
+                    g_failed += 1
+                    logger.warning(
+                        f'[pipeline] 酒店 {row["ip"]}:{row["port"]} '
+                        f'无有效频道，跳过导入')
+                    continue
+                play_url = channels[0]['play_url']
+            name = ''.join(x for x in [row.get('geo') or row.get('region') or '',
+                                        row.get('isp') or ''] if x)
+            name = ''.join(name.split()) or group
+            try:
+                ok, msg = ipscan_panel.import_task_from_play_url(play_url, name)
+            except Exception as e:
+                g_failed += 1
+                logger.exception(f'[pipeline] 导入 {play_url} 失败: {e}')
                 continue
-            play_url = channels[0]['play_url']
-        name = ''.join(x for x in [row.get('geo') or row.get('region') or '',
-                                    row.get('isp') or ''] if x)
-        name = ''.join(name.split())
-        try:
-            ok, msg = ipscan_panel.import_task_from_play_url(play_url, name)
-        except Exception as e:
-            failed += 1
-            logger.exception(f'[pipeline] 导入 {play_url} 失败: {e}')
-            continue
-        if ok:
-            imported += 1
-        elif '已在扫描任务中' in msg:
-            skipped += 1
-        else:
-            failed += 1
-        logger.info(f'[pipeline] 导入最快地址 {play_url}：{msg}')
+            if ok:
+                g_imported += 1
+            elif '已在扫描任务中' in msg:
+                g_skipped += 1  # 已存在不占名额，继续往后取
+            else:
+                g_failed += 1
+            logger.info(f'[pipeline] 分组「{group}」导入地址 {play_url}：{msg}')
+        imported += g_imported
+        skipped += g_skipped
+        failed += g_failed
+        logger.info(
+            f'[pipeline] 分组「{group}」有效 {len(members)} 条，'
+            f'新导入扫描任务 {g_imported} 个、跳过已存在 {g_skipped} 个'
+            + (f'、失败 {g_failed} 个' if g_failed else ''))
+    logger.info(f'[pipeline] 每分组导入完成：共 {len(groups)} 个分组，'
+                f'新增 {imported} 个、跳过已存在 {skipped} 个、失败 {failed} 个')
     return imported, skipped, failed
 
 
+# 旧名兼容（口径已改为每分组 per_group 个）
+_import_top_fastest = _import_top_per_group
+
 def _run_scrape_pipeline(progress=None):
-    """采集后自动流水线：采集→验证→断流检测→清理卡顿/断流→导入最快10个。
+    """采集后自动流水线：采集→验证→断流检测→清理卡顿/断流（含扫描任务）→每分组导入最快稳定5个。
 
     持全局任务锁一次，内部调用无锁版本避免自抢锁。开关
     general.auto_pipeline 关闭时只采集（旧行为）。某步失败记录后
@@ -673,13 +730,13 @@ def _run_scrape_pipeline(progress=None):
             result['errors'].append(f'{label}失败: {e}')
             logger.exception(f'[pipeline] {label}失败，继续后续步骤: {e}')
 
-    _progress('导入最快 10 个到扫描任务中…')
+    _progress('每分组导入最快稳定不卡顿的 5 个到扫描任务中…')
     try:
-        imported, skipped, failed = _import_top_fastest(10)
+        imported, skipped, failed = _import_top_per_group(5)
         result.update(imported=imported, skipped=skipped, failed=failed)
     except Exception as e:
         result['errors'].append(f'导入失败: {e}')
-        logger.exception(f'[pipeline] 导入最快10个失败: {e}')
+        logger.exception(f'[pipeline] 每分组导入失败: {e}')
 
     msg = (f'流水线完成：采集 {result["scraped"]} 条，清理卡顿/断流 {result["cleaned"]} 条，'
            f'导入扫描任务新增 {result["imported"]} 个、跳过已存在 {result["skipped"]} 个')

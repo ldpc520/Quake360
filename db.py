@@ -261,6 +261,19 @@ def get_ips_export_valid():
         return [dict(r) for r in c.fetchall()]
 
 
+def get_live_bad_ips():
+    """当前有效地址中的卡顿/断流记录（酒店只算根记录），清理前取清单
+    供连带禁用对应扫描任务。"""
+    with _lock, _conn() as conn:
+        c = conn.cursor()
+        c.execute("""SELECT * FROM ips
+                     WHERE status='valid'
+                       AND live_status IN ('broken', 'slow')
+                       AND (type != '酒店' OR channel IS NULL)
+                     ORDER BY speed_ms ASC""")
+        return [dict(r) for r in c.fetchall()]
+
+
 def delete_live_bad():
     """批量删除当前有效地址中的卡顿与断流（live_status IN 'broken','slow'）。
     返回删除条数；不影响 daily 失效删除逻辑。"""
