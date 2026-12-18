@@ -2855,6 +2855,15 @@ if(scanTabActive) window.scrollTo(0, document.body.scrollHeight);
 '''
 
 PANEL_HTML = r'''
+<style>
+.gbtn.icon{padding:6px 8px;line-height:0}
+.gbtn.icon svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.gbtn.icon.active{background:#20a53a;color:#fff}
+.bar-list{margin-top:10px;border-top:1px dashed var(--border);padding-top:10px}
+.bar-list-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:12px;color:var(--dim)}
+.bar-list-bar .gbtn{font-size:12px;padding:4px 10px}
+.bar-list pre{font-family:Consolas,monospace;font-size:11px;line-height:1.8;max-height:300px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-all;color:var(--text)}
+</style>
 <div class="ct" style="max-width:760px;margin:0 auto;padding:16px 12px 40px">
 <h1 style="font-size:18px;text-align:center;margin-bottom:4px;color:var(--text)">IPTV <span style="color:var(--accent)">节点面板</span></h1>
 <p class="sub" style="text-align:center;font-size:12px;color:var(--dim);margin-bottom:16px">每个分组独立选择节点，同时生效</p>
@@ -2975,6 +2984,32 @@ function pick(ipPort){
     });
 }
 
+var loggedIn = {{ logged_in|tojson|safe }};
+var ICON_COPY = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+var ICON_EYE = '<svg viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+var openListKey = '';      // 当前展开列表 ct:group（手风琴，同时只开一个）
+var openListLines = [];
+function escHtml(t){return String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
+function toggleGroupList(group){
+  if (!loggedIn){ location.href = '/admin.php'; return; }  // 整套列表不公开，公开面板跳后台登录
+  var key = ct + ':' + group;
+  if (openListKey === key){ openListKey = ''; openListLines = []; renderBars(); return; }
+  fetch('/ipscan/api/multicast_ids/view?group=' + encodeURIComponent(group))
+    .then(function(r){return r.json()})
+    .then(function(d){
+      openListKey = key; openListLines = (d && d.lines) || [];
+      renderBars();
+    })
+    .catch(function(){ toast('列表加载失败'); });
+}
+function copyAllList(){
+  if (!openListLines.length){ toast('暂无频道'); return; }
+  cp(openListLines.map(function(l){ return l.name + ',' + l.url; }).join('\n'));
+  toast('整套列表已复制（' + openListLines.length + ' 条）');
+}
+function exportList(group, fmt){
+  window.location.href = '/ipscan/api/multicast_ids/export?group=' + encodeURIComponent(group) + '&format=' + fmt;
+}
 function copyUrlForGroup(group){
   var info = selInfoFor(ct)[group];
   var selObj = selFor(ct);
@@ -3012,10 +3047,20 @@ function renderBars(){
     h += '<div class="dot" style="width:8px;height:8px;border-radius:50%;flex-shrink:0;background:var(--accent2);box-shadow:0 0 6px var(--accent2)"></div>';
     h += '<div class="gname" style="font-weight:600;color:var(--accent2);font-size:13px;word-break:break-all;min-width:0">'+groupLabel(g)+'</div>';
     h += '<div class="gip" style="color:var(--dim);font-family:monospace;font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+ipPort+'</div>';
-    h += '<div class="gbtns" style="display:flex;gap:8px;flex-wrap:wrap;max-width:100%">';
-    h += '<button class="gbtn" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')">复制</button>';
+    var gq = g.replace(/'/g,"\\'");
+    var isOpen = (openListKey === ct + ':' + g);
+    h += '<div class="gbtns" style="display:flex;gap:6px;flex-wrap:wrap;max-width:100%">';
+    h += '<button class="gbtn icon'+(isOpen?' active':'')+'" title="查看列表" aria-label="查看列表" onclick="toggleGroupList(\''+gq+'\')">'+ICON_EYE+'</button>';
+    h += '<button class="gbtn icon" title="复制地址" aria-label="复制地址" onclick="copyUrlForGroup(\''+gq+'\')">'+ICON_COPY+'</button>';
     h += '</div></div>';
-    h += '<div class="bar-url" onclick="copyUrlForGroup(\''+g.replace(/'/g,"\\'")+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
+    h += '<div class="bar-url" onclick="copyUrlForGroup(\''+gq+'\')" style="color:var(--accent);font-family:monospace;font-size:11px;cursor:pointer;word-break:break-all;line-height:1.6;padding-left:18px">'+url+'</div>';
+    if (isOpen){
+      h += '<div class="bar-list"><div class="bar-list-bar"><span>'+escHtml(groupLabel(g))+' 整套列表（'+openListLines.length+' 条）</span><span>';
+      h += '<button class="gbtn" onclick="copyAllList()">复制全部</button> ';
+      h += '<button class="gbtn" onclick="exportList(\''+gq+'\',\'m3u\')">导出M3U</button> ';
+      h += '<button class="gbtn" onclick="exportList(\''+gq+'\',\'txt\')">导出TXT</button>';
+      h += '</span></div><pre>'+escHtml(openListLines.length ? openListLines.map(function(l){ return l.name + ',' + l.url; }).join('\n') : '暂无频道（组播请在后台工具箱刷新自动获取，酒店需先采集入库）')+'</pre></div>';
+    }
     h += '</div>';
   }
   if (!hasAny){
