@@ -3965,6 +3965,99 @@ def api_multicast_ids_export():
     return resp
 
 
+# ── 订阅地址（带密钥，播放器可直接填、自动刷新整套列表）──
+# 整套列表仍不公开：无密钥/密钥错误一律 404；密钥存 data/ipscan/.sub_key
+# （数据卷内，重建不丢；不进仓库/镜像），后台可重置，重置后旧地址立即失效。
+_SUB_KEY_PATH = os.path.join(DATA_DIR, '.sub_key')
+_sub_key_lock = threading.Lock()
+
+
+def _sub_key(create=True):
+    with _sub_key_lock:
+        try:
+            with open(_SUB_KEY_PATH, encoding='utf-8') as f:
+                key = f.read().strip()
+            if key:
+                return key
+        except OSError:
+            pass
+        if not create:
+            return ''
+        key = secrets.token_urlsafe(24)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = _SUB_KEY_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(key)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, _SUB_KEY_PATH)
+        return key
+
+
+def _sub_urls(group, host):
+    from urllib.parse import quote
+    key = _sub_key()
+    g = quote(group, safe='')
+    return (f'http://{host}/sub/{key}/{g}.m3u',
+            f'http://{host}/sub/{key}/{g}.txt')
+
+
+@bp.route('/api/subscription')
+def api_subscription():
+    """后台取某分组订阅地址（需登录，整套列表不公开）。"""
+    group = re.sub(r'\s+', '', request.args.get('group', ''))
+    if not _is_hotel_group(group):
+        group = group_key(group)
+    if not group:
+        return jsonify(ok=False, error='缺少分组'), 400
+    m3u, txt = _sub_urls(group, request.host)
+    return jsonify(ok=True, group=group, m3u=m3u, txt=txt)
+
+
+@bp.route('/api/subscription/reset', methods=['POST'])
+def api_subscription_reset():
+    """重置订阅密钥：旧订阅地址立即失效（需登录+CSRF）。"""
+    with _sub_key_lock:
+        try:
+            os.remove(_SUB_KEY_PATH)
+        except OSError:
+            pass
+    _sub_key()
+    return jsonify(ok=True, msg='订阅密钥已重置，旧订阅地址已失效，请重新复制')
+
+
+@play_bp.route('/sub/<key>/<group>.m3u')
+@play_bp.route('/sub/<key>/<group>.txt')
+def subscription(key, group):
+    """播放器订阅端点：密钥对才返回整套列表（内联，不下载文件）。
+
+    频道地址用请求时的 host 生成，与导出文件一致；播放器每次刷新
+    都拿到最新频道表，节点自动切换不影响地址。
+    """
+    expected = _sub_key(create=False)
+    if not expected or not secrets.compare_digest(key, expected):
+        return Response('not found', status=404)
+    fmt = 'm3u' if request.path.endswith('.m3u') else 'txt'
+    group = re.sub(r'\s+', '', group)
+    if not _is_hotel_group(group):
+        group = group_key(group)
+    lines = group_full_lines(group, request.host)
+    if not lines:
+        return Response('no channels', status=404)
+    if fmt == 'm3u':
+        body = '#EXTM3U\n' + '\n'.join(
+            f'#EXTINF:-1,{name}\n{url}' for name, url in lines) + '\n'
+        mime = 'audio/x-mpegurl; charset=utf-8'
+    else:
+        body = '\n'.join(f'{name},{url}' for name, url in lines) + '\n'
+        mime = 'text/plain; charset=utf-8'
+    resp = Response(body, content_type=mime)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 TOOLS_HTML = r'''
 <div style="padding:20px 24px;max-width:1200px;margin:0 auto;font-family:-apple-system,'Microsoft YaHei',sans-serif">
 
@@ -4148,7 +4241,7 @@ display:{{ 'block' if hint else 'none' }}">{{ hint }}</p>
 <div id="tabM3u" class="tb-pane" style="display:none">
   <div class="tb-card">
     <div class="tb-title"><span>📁 组播列表/酒店列表</span></div>
-    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">组播列表按省份+运营商从公开仓库自动获取并用已选节点逐条实测，只存通的；酒店指纹组频道表来自已采集明细。整套地址走代理分组路径，已选节点自动切换后地址不变。点「查看」在该行下方展开列表。</p>
+    <p style="font-size:12px;color:var(--dim);margin:0 0 12px">组播列表按省份+运营商从公开仓库自动获取并用已选节点逐条实测，只存通的；酒店指纹组频道表来自已采集明细。整套地址走代理分组路径，已选节点自动切换后地址不变。点「查看」在该行下方展开列表。点「订阅地址」复制带密钥的 M3U 订阅地址，填进 PC/电视播放器即可自动刷新整套列表，不用再导出文件；地址别外传，泄露了点 <a href="javascript:resetSubKey()" style="color:#20a53a">重置订阅密钥</a>，旧地址立即失效。</p>
     <div class="ids-subtabs">
       <button id="idsSubMulticast" class="ids-subtab active" onclick="switchIdsKind('multicast')">组播</button>
       <button id="idsSubHotel" class="ids-subtab" onclick="switchIdsKind('hotel')">酒店</button>
@@ -4364,6 +4457,7 @@ function renderIdsTable() {
     html += '<button class="btn-copy" data-group="'+safe+'" onclick="viewIds(this.dataset.group)">'+(open?'▲ 收起':'👁 查看')+'</button> ';
     html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'m3u\')">M3U</button> ';
     html += '<button class="btn-copy" data-group="'+safe+'" onclick="exportIds(this.dataset.group,\'txt\')">TXT</button>';
+    html += ' <button class="btn-copy" data-group="'+safe+'" onclick="copySub(this.dataset.group)">🔗 订阅地址</button>';
     html += '</td></tr>';
     if(open){
       html += '<tr class="ids-expand"><td colspan="6">'
@@ -4409,6 +4503,21 @@ function copyIdsView(group) {
 }
 function exportIds(group, fmt) {
   window.location.href = '/ipscan/api/multicast_ids/export?group=' + encodeURIComponent(group) + '&format=' + fmt;
+}
+function copySub(group) {
+  fetch('/ipscan/api/subscription?group=' + encodeURIComponent(group))
+    .then(function(r){return r.json();}).then(function(d){
+      if(!d.ok){ toast(d.error||'获取订阅地址失败','error'); return; }
+      cp(d.m3u);
+      toast('订阅地址已复制，填进播放器的 M3U 订阅即可自动刷新', 'ok');
+    }).catch(function(e){ toast(e.message,'error'); });
+}
+function resetSubKey() {
+  if(!confirm('重置后所有旧订阅地址立即失效，播放器里要重新填新地址。确定重置？')) return;
+  fetch('/ipscan/api/subscription/reset', {method:'POST'})
+    .then(function(r){return r.json();}).then(function(d){
+      toast(d.msg || d.error || '已重置', d.ok ? 'ok' : 'error');
+    }).catch(function(e){ toast(e.message,'error'); });
 }
 
 function iptvCopyAll() {

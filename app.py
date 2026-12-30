@@ -56,7 +56,8 @@ app.register_blueprint(ipscan_panel.bp)
 app.register_blueprint(ipscan_panel.play_bp)
 # 公开端点：根路径节点面板只公开查看/选节点/测速（整套列表已移后台），
 # 播放接口公开（播放器无法带登录态）；其余后台走统一登录/Token/CSRF
-_PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls')
+_PLAY_ENDPOINTS = ('ipscan_play.proxy_udp', 'ipscan_play.proxy_hls',
+                   'ipscan_play.subscription')
 _PUBLIC_ENDPOINTS = _PLAY_ENDPOINTS + (
     'public_panel', 'node_panel', 'login', 'login_redirect', 'activate', 'static',
     'ipscan.panel_redirect', 'ipscan.api_select', 'ipscan.api_speedtest',
